@@ -1,0 +1,66 @@
+#pragma once
+
+#include "../../backends/attention_backends.hpp"
+#include "../../engine/distributed/communication_group.hpp"
+#include "../../global_state/forward_context.hpp"
+#include "../../layers/linear/linear.hpp"
+#include "../../layers/normalization/rmsnorm.hpp"
+#include "../../weights/weights.hpp"
+#include "gemma4_config.hpp"
+#include "gemma4_rope.hpp"
+#include <memory>
+#include <vector>
+
+namespace infinilm::models::gemma4 {
+
+class Gemma4Attention : public infinilm::weights::ModelWeights {
+public:
+    Gemma4Attention(infinilm::runtime::Runtime &runtime,
+                    const Gemma4TextSpec &text_spec,
+                    const Gemma4LayerSpec &layer_spec,
+                    std::shared_ptr<Gemma4RoPE> rope,
+                    infinilm::runtime::DataType dtype,
+                    const engine::distributed::RankInfo &rank_info,
+                    backends::AttentionBackend attention_backend);
+
+    infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &positions,
+                                      const infinilm::runtime::Tensor &hidden_states,
+                                      global_state::ForwardContext &forward_context) const;
+
+    const Gemma4LayerSpec &layer_spec() const { return layer_spec_; }
+
+private:
+    infinilm::runtime::Tensor apply_rmsnorm_last_dim_(infinilm::runtime::Runtime &runtime,
+                                                      const infinilm::runtime::Tensor &x,
+                                                      const infinilm::runtime::Tensor &weight) const;
+
+    infinilm::runtime::Tensor forward_paged_(const infinilm::runtime::Tensor &positions,
+                                             const infinilm::runtime::Tensor &hidden_states,
+                                             global_state::ForwardContext &forward_context) const;
+
+    infinilm::runtime::Tensor forward_static_(const infinilm::runtime::Tensor &positions,
+                                              const infinilm::runtime::Tensor &hidden_states,
+                                              global_state::ForwardContext &forward_context) const;
+
+    Gemma4LayerSpec layer_spec_;
+    size_t hidden_size_{0};
+    size_t num_heads_{0};
+    size_t num_kv_heads_{0};
+    size_t head_dim_{0};
+    double rms_norm_eps_{1e-6};
+    std::vector<int64_t> window_size_{-1, -1};
+    backends::AttentionBackend attention_backend_;
+    infinilm::runtime::Device device_;
+
+    std::shared_ptr<Gemma4RoPE> rope_;
+    std::shared_ptr<layers::linear::ColumnParallelLinear> q_proj_;
+    std::shared_ptr<layers::linear::ColumnParallelLinear> k_proj_;
+    std::shared_ptr<layers::linear::ColumnParallelLinear> v_proj_;
+    std::shared_ptr<layers::linear::RowParallelLinear> o_proj_;
+
+    std::shared_ptr<layers::RMSNorm> q_norm_;
+    std::shared_ptr<layers::RMSNorm> k_norm_;
+    infinilm::runtime::Tensor v_norm_ones_; // Non-checkpoint unit scale for with_scale=False
+};
+
+} // namespace infinilm::models::gemma4

@@ -205,6 +205,7 @@ class ModelRunner:
             "hygon",
             "iluvatar",
             "metax",
+            "mars",
             "mlu",
             "musa",
             "npu",
