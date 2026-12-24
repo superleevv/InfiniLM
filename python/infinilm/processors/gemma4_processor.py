@@ -6,6 +6,7 @@ import torch
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer
 from transformers.models.gemma4.modeling_gemma4 import (
+    Gemma4AudioModel,
     Gemma4MultimodalEmbedder,
     Gemma4VisionModel,
 )
@@ -23,6 +24,8 @@ class Gemma4Processor(BasicLLMProcessor):
         with open(os.path.join(model_dir_path, "config.json"), "r", encoding="utf-8") as f:
             raw_cfg = json.load(f)
         self.image_token_id = int(raw_cfg.get("image_token_id", 258880))
+        self.audio_token_id = int(raw_cfg.get("audio_token_id", 258881))
+        self.has_audio_config = bool(raw_cfg.get("audio_config"))
         self.pad_token_id = int(raw_cfg.get("text_config", {}).get("pad_token_id", 0))
         dtype_name = raw_cfg.get("text_config", {}).get("dtype", raw_cfg.get("dtype", "bfloat16"))
         self.pixel_values_dtype = getattr(torch, str(dtype_name), torch.bfloat16)
@@ -32,10 +35,12 @@ class Gemma4Processor(BasicLLMProcessor):
             model_dir_path
         )
 
-        # 懒加载视觉编码器，纯文本请求零显存开销
+        # 懒加载视觉与音频编码器，纯文本请求零显存开销
         self._vision_tower = None
         self._embed_vision = None
         self._vision_pooling_kernel = None
+        self._audio_tower = None
+        self._embed_audio = None
 
     def _ensure_vision_loaded(self):
         if self._vision_tower is not None:
@@ -52,7 +57,6 @@ class Gemma4Processor(BasicLLMProcessor):
             .eval()
         )
 
-        # 仅从 safetensors 加载 vision_tower 和 embed_vision 权重
         vt_sd, ev_sd = {}, {}
         for sf_path in sorted(glob.glob(os.path.join(self.model_dir_path, "*.safetensors"))):
             sd = load_file(sf_path, device="cpu")
@@ -67,6 +71,36 @@ class Gemma4Processor(BasicLLMProcessor):
         self._vision_tower = vision_tower
         self._embed_vision = embed_vision
         self._vision_pooling_kernel = cfg.vision_config.pooling_kernel_size
+
+    def _ensure_audio_loaded(self):
+        if self._audio_tower is not None:
+            return
+        if not self.has_audio_config:
+            raise ValueError("This Gemma4 model does not have audio_config and does not support audio inputs.")
+        cfg = AutoConfig.from_pretrained(self.model_dir_path)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = self.pixel_values_dtype
+
+        audio_tower = Gemma4AudioModel(cfg.audio_config).to(device=device, dtype=dtype).eval()
+        embed_audio = (
+            Gemma4MultimodalEmbedder(cfg.audio_config, cfg.text_config)
+            .to(device=device, dtype=dtype)
+            .eval()
+        )
+
+        at_sd, ea_sd = {}, {}
+        for sf_path in sorted(glob.glob(os.path.join(self.model_dir_path, "*.safetensors"))):
+            sd = load_file(sf_path, device="cpu")
+            for k, v in sd.items():
+                if k.startswith("model.audio_tower."):
+                    at_sd[k[len("model.audio_tower."):]] = v
+                elif k.startswith("model.embed_audio."):
+                    ea_sd[k[len("model.embed_audio."):]] = v
+        audio_tower.load_state_dict(at_sd, strict=True)
+        embed_audio.load_state_dict(ea_sd, strict=True)
+
+        self._audio_tower = audio_tower
+        self._embed_audio = embed_audio
 
     @torch.no_grad()
     def _encode_images(self, pixel_values: torch.Tensor, image_position_ids: torch.Tensor):
@@ -84,8 +118,45 @@ class Gemma4Processor(BasicLLMProcessor):
         k_squared = int((pos.shape[1] // output_length) ** 0.5) ** 2
         non_pad_mask = (pos != -1).all(dim=-1)
         split_sizes = (non_pad_mask.sum(dim=-1) // k_squared).tolist()
-        # 返回 CPU contiguous tensor 列表，供 infinicore.from_torch 使用
         return [t.detach().to("cpu", dtype=dtype).contiguous() for t in torch.split(pooler_output, split_sizes)]
+
+    @torch.no_grad()
+    def _encode_audios(
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor,
+        expected_lengths: list[int],
+    ):
+        self._ensure_audio_loaded()
+        device = next(self._audio_tower.parameters()).device
+        dtype = self.pixel_values_dtype
+
+        feats = input_features.to(device=device, dtype=dtype)
+        mask = input_features_mask.to(device=device)
+
+        audio_outputs = self._audio_tower(feats, mask)
+        pooler_output = self._embed_audio(inputs_embeds=audio_outputs.last_hidden_state)
+
+        # pooler_output shape: [batch_audios, max_audio_tokens, hidden_size]
+        embeds = []
+        for idx, exp_len in enumerate(expected_lengths):
+            emb = pooler_output[idx, :exp_len, :]
+            embeds.append(emb.detach().to("cpu", dtype=dtype).contiguous())
+        return embeds
+
+    @staticmethod
+    def _find_token_spans(ids_list: list[int], target_id: int) -> list[list[int]]:
+        bounds = []
+        i, n = 0, len(ids_list)
+        while i < n:
+            if ids_list[i] == target_id:
+                start = i
+                while i < n and ids_list[i] == target_id:
+                    i += 1
+                bounds.append([start, i])
+            else:
+                i += 1
+        return bounds
 
     @override
     def __call__(
@@ -97,52 +168,70 @@ class Gemma4Processor(BasicLLMProcessor):
         return_tensors: str = None,
         **kwargs,
     ) -> dict:
-        if videos or audios:
-            raise NotImplementedError("Gemma4Processor currently supports text and image inputs")
-        if not images:
+        if videos:
+            raise NotImplementedError("Gemma4Processor does not support video inputs")
+        if not images and not audios:
             return self.tokenizer(prompt, return_tensors=return_tensors, add_special_tokens=False)
 
-        result = self.processor(
-            text=prompt,
-            images=images,
-            return_tensors=return_tensors or "pt",
-            **kwargs,
-        )
+        proc_kwargs = {"text": prompt, "return_tensors": return_tensors or "pt", **kwargs}
+        if images:
+            proc_kwargs["images"] = images
+        if audios:
+            proc_kwargs["audio"] = audios
+
+        result = self.processor(**proc_kwargs)
         input_ids = result["input_ids"]
         ids_1d = input_ids[0] if input_ids.ndim == 2 else input_ids
         ids_list = ids_1d.tolist()
 
-        # 找出所有连续 image_token_id 区间 [start, end)
-        bounds = []
-        i, n = 0, len(ids_list)
-        while i < n:
-            if ids_list[i] == self.image_token_id:
-                start = i
-                while i < n and ids_list[i] == self.image_token_id:
-                    i += 1
-                bounds.append([start, i])
-            else:
-                i += 1
+        mm_items = []  # list of (bound, embed_tensor)
 
-        # 计算图像特征
-        image_embeds_list = self._encode_images(
-            result.pop("pixel_values"), result.pop("image_position_ids")
-        )
-        if len(image_embeds_list) != len(bounds):
-            raise RuntimeError(
-                f"Gemma4 image count mismatch: embeds={len(image_embeds_list)} vs bounds={len(bounds)}"
+        if images:
+            img_bounds = self._find_token_spans(ids_list, self.image_token_id)
+            img_embeds = self._encode_images(
+                result.pop("pixel_values"), result.pop("image_position_ids")
             )
-        for idx, (emb, (s, e)) in enumerate(zip(image_embeds_list, bounds)):
-            if emb.shape[0] != (e - s):
+            if len(img_embeds) != len(img_bounds):
                 raise RuntimeError(
-                    f"Gemma4 image[{idx}] token mismatch: embeds={emb.shape[0]} vs span={e - s}"
+                    f"Gemma4 image count mismatch: embeds={len(img_embeds)} vs bounds={len(img_bounds)}"
                 )
+            for idx, (emb, (s, e)) in enumerate(zip(img_embeds, img_bounds)):
+                if emb.shape[0] != (e - s):
+                    raise RuntimeError(
+                        f"Gemma4 image[{idx}] token mismatch: embeds={emb.shape[0]} vs span={e - s}"
+                    )
+                mm_items.append(([s, e], emb))
 
-        # 将 image_token_id 替换为 pad_token_id，确保 C++ 侧 embed_tokens 和 PLE 与 HF 100% 一致
-        masked_ids = [self.pad_token_id if t == self.image_token_id else t for t in ids_list]
+        if audios:
+            aud_bounds = self._find_token_spans(ids_list, self.audio_token_id)
+            expected_lens = [e - s for s, e in aud_bounds]
+            aud_embeds = self._encode_audios(
+                result.pop("input_features"),
+                result.pop("input_features_mask"),
+                expected_lens,
+            )
+            if len(aud_embeds) != len(aud_bounds):
+                raise RuntimeError(
+                    f"Gemma4 audio count mismatch: embeds={len(aud_embeds)} vs bounds={len(aud_bounds)}"
+                )
+            for idx, (emb, (s, e)) in enumerate(zip(aud_embeds, aud_bounds)):
+                if emb.shape[0] != (e - s):
+                    raise RuntimeError(
+                        f"Gemma4 audio[{idx}] token mismatch: embeds={emb.shape[0]} vs span={e - s}"
+                    )
+                mm_items.append(([s, e], emb))
+
+        # 按 token 起始位置排序，保证图文音混排注入顺序确定
+        mm_items.sort(key=lambda x: x[0][0])
+        bounds = [b for b, _ in mm_items]
+        embeds_list = [e for _, e in mm_items]
+
+        # 将 image_token_id / audio_token_id 替换为 pad_token_id，确保 C++ 侧 embed_tokens 和 PLE 与 HF 一致
+        mm_token_ids = {self.image_token_id, self.audio_token_id}
+        masked_ids = [self.pad_token_id if t in mm_token_ids else t for t in ids_list]
         result["input_ids"] = torch.tensor([masked_ids], dtype=ids_1d.dtype)
         result["attention_mask"] = torch.ones_like(result["input_ids"])
-        result["gemma4_image_embeds"] = image_embeds_list
+        result["gemma4_image_embeds"] = embeds_list
         result["image_bound"] = torch.tensor(bounds, dtype=torch.int64)
         return result
 
@@ -158,6 +247,8 @@ class Gemma4Processor(BasicLLMProcessor):
                         t = item.get("type")
                         if t == "image_url":
                             new_content.append({"type": "image"})
+                        elif t == "audio_url":
+                            new_content.append({"type": "audio"})
                         elif t == "text":
                             new_content.append({"type": "text", "text": item.get("text", "")})
                         else:
@@ -207,7 +298,7 @@ class Gemma4Processor(BasicLLMProcessor):
                 if int(bound[1]) <= num_cached:
                     continue
                 if int(bound[0]) < num_cached:
-                    raise RuntimeError("Gemma4 cannot partially cache an image span")
+                    raise RuntimeError("Gemma4 cannot partially cache a multimodal span")
                 pixel_values.append(infinicore.from_torch(img_emb))
                 bounds.append(infinicore.from_torch(bound - num_cached))
                 request_ids.append(request_id)

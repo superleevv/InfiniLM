@@ -1,9 +1,11 @@
 import base64
 import binascii
 import hashlib
+import subprocess
 from io import BytesIO
 from typing import List, Union
 
+import numpy as np
 from PIL import Image
 
 
@@ -23,6 +25,57 @@ def _load_image(image_url):
         return Image.open(BytesIO(image_data)).convert("RGB"), image_id
 
     return Image.open(image_url).convert("RGB"), image_url
+
+
+def _decode_audio_ffmpeg(src: Union[str, bytes], target_sr: int = 16000) -> np.ndarray:
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        "pipe:0" if isinstance(src, bytes) else str(src),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "1",
+        "-ar",
+        str(target_sr),
+        "pipe:1",
+    ]
+    proc = subprocess.run(
+        cmd,
+        input=src if isinstance(src, bytes) else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed to decode audio: {proc.stderr.decode('utf-8', errors='ignore')}")
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def _load_audio(audio_url):
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        try:
+            _, encoded = audio_url.split(",", 1)
+        except ValueError as exc:
+            raise ValueError("Invalid data audio URL.") from exc
+
+        try:
+            audio_data = base64.b64decode(encoded, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+
+        audio_id = f"data:audio:{hashlib.sha256(audio_data).hexdigest()}"
+        return _decode_audio_ffmpeg(audio_data), audio_id
+
+    if isinstance(audio_url, str):
+        return _decode_audio_ffmpeg(audio_url), audio_url
+
+    return audio_url, f"predecoded_audio:{id(audio_url)}"
 
 
 def has_multimodal_inputs(messages: Union[List[dict], dict]) -> bool:
@@ -75,8 +128,12 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                     video_urls.append(
                         f"predecoded_video:{len(video_urls)}:{len(video)}"
                     )
-            else:  # TODO support audio
-                raise NotImplementedError("Only image/video input is supported for now")
+            elif item.get("type") == "audio_url":
+                audio, audio_id = _load_audio(item["audio_url"]["url"])
+                audios.append(audio)
+                audio_urls.append(audio_id)
+            else:
+                raise NotImplementedError(f"Unsupported multimodal input type: {item.get('type')}")
 
     return {
         "images": images,
