@@ -338,6 +338,35 @@ infinilm::runtime::Tensor Gemma4TextModel::forward(
         throw std::invalid_argument("Gemma4TextModel::forward requires input_ids and position_ids");
     }
     auto inputs_embeds = embed_tokens(input.input_ids.value(), runtime);
+    if (input.pixel_values.has_value() && !input.pixel_values->empty()) {
+        if (!input.image_bound.has_value() || !input.input_offsets.has_value()
+            || !forward_context.mm_metadata.image_req_ids.has_value()) {
+            throw std::runtime_error("Gemma4: image_bound, input_offsets, and image_req_ids are required");
+        }
+        const auto &req_ids = *forward_context.mm_metadata.image_req_ids;
+        auto offsets_cpu = input.input_offsets.value()->device().type() == infinilm::runtime::Device::Type::kCpu
+                             ? input.input_offsets.value()
+                             : input.input_offsets.value()->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        const auto *offsets = reinterpret_cast<const int32_t *>(offsets_cpu->data());
+        for (size_t i = 0; i < input.pixel_values->size(); ++i) {
+            auto bound_cpu = input.image_bound->at(i)->device().type() == infinilm::runtime::Device::Type::kCpu
+                               ? input.image_bound->at(i)
+                               : input.image_bound->at(i)->to(runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+            const auto *bound = reinterpret_cast<const int64_t *>(bound_cpu->data());
+            const size_t req_start = static_cast<size_t>(offsets[req_ids.at(i)]);
+            const size_t img_start = static_cast<size_t>(bound[0]);
+            const size_t img_len = static_cast<size_t>(bound[1] - bound[0]);
+            auto img_emb = input.pixel_values->at(i);
+            if (img_emb->device().type() != runtime.device().type()) {
+                img_emb = img_emb->to(runtime, runtime.device());
+            }
+            if (img_emb->size(0) != img_len) {
+                throw std::runtime_error("Gemma4: image_embeds length mismatch");
+            }
+            inputs_embeds->narrow({{1, req_start + img_start, img_len}})
+                ->copy_from(runtime, img_emb->unsqueeze(0));
+        }
+    }
     auto ple = compute_per_layer_inputs(input.input_ids.value(), inputs_embeds, runtime);
     return forward_embeds(inputs_embeds, ple, input.position_ids.value(), forward_context);
 }
