@@ -179,13 +179,14 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     const infinilm::runtime::Tensor &positions,
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::runtime::Tensor &per_layer_input,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    PagedHostMetadata *host_meta) const {
     auto &runtime = forward_context.require_runtime();
 
     // 1. Attention block
     auto residual = hidden_states;
     auto h = apply_rmsnorm_2d(runtime, hidden_states, *input_layernorm_);
-    h = self_attn_->forward(positions, h, forward_context);
+    h = self_attn_->forward(positions, h, forward_context, host_meta);
     h = apply_rmsnorm_2d(runtime, h, *post_attention_layernorm_);
     auto out = add_tensors(runtime, residual, h);
 
@@ -315,6 +316,7 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
     const size_t b = hidden_states->size(0);
     const size_t s = hidden_states->size(1);
     const size_t ple_dim = spec_.hidden_size_per_layer_input;
+    PagedHostMetadata host_meta;
 
     for (size_t i = 0; i < spec_.num_hidden_layers; ++i) {
         infinilm::runtime::Tensor pli;
@@ -324,7 +326,7 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
             (void)b;
             (void)s;
         }
-        hidden_states = layers_[i]->forward(positions, hidden_states, pli, forward_context);
+        hidden_states = layers_[i]->forward(positions, hidden_states, pli, forward_context, &host_meta);
     }
 
     return apply_rmsnorm_2d(runtime, hidden_states, *norm_);

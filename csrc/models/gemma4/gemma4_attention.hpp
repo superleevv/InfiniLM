@@ -13,6 +13,14 @@
 
 namespace infinilm::models::gemma4 {
 
+struct PagedHostMetadata {
+    std::vector<int32_t> seqlens;
+    std::vector<int32_t> block_tables;
+    std::vector<int32_t> q_offs;
+    size_t max_blocks_per_req{0};
+    bool valid{false};
+};
+
 class Gemma4Attention : public infinilm::weights::ModelWeights {
 public:
     Gemma4Attention(infinilm::runtime::Runtime &runtime,
@@ -25,7 +33,8 @@ public:
 
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &positions,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      global_state::ForwardContext &forward_context) const;
+                                      global_state::ForwardContext &forward_context,
+                                      PagedHostMetadata *host_meta = nullptr) const;
 
     const Gemma4LayerSpec &layer_spec() const { return layer_spec_; }
 
@@ -36,7 +45,8 @@ private:
 
     infinilm::runtime::Tensor forward_paged_(const infinilm::runtime::Tensor &positions,
                                              const infinilm::runtime::Tensor &hidden_states,
-                                             global_state::ForwardContext &forward_context) const;
+                                             global_state::ForwardContext &forward_context,
+                                             PagedHostMetadata *host_meta = nullptr) const;
 
     infinilm::runtime::Tensor forward_static_(const infinilm::runtime::Tensor &positions,
                                               const infinilm::runtime::Tensor &hidden_states,

@@ -51,7 +51,8 @@ public:
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &positions,
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::runtime::Tensor &per_layer_input,
-                                      global_state::ForwardContext &forward_context) const;
+                                      global_state::ForwardContext &forward_context,
+                                      PagedHostMetadata *host_meta = nullptr) const;
 
 private:
     Gemma4LayerSpec layer_spec_;

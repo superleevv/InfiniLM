@@ -116,12 +116,18 @@ infinilm::runtime::Tensor compute_generic_sdpa_single(
     const size_t ngroup = num_heads / num_kv_heads;
 
     // Q: [num_kv_heads, ngroup * q_len, head_dim]
-    auto Q = q_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, ngroup * q_len, head_dim});
+    auto Q = (q_len == 1 && q_seq->is_contiguous())
+                 ? q_seq->view({num_kv_heads, ngroup, head_dim})
+                 : q_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, ngroup * q_len, head_dim});
     // K: [num_kv_heads, kv_len, head_dim] -> K_T: [num_kv_heads, head_dim, kv_len]
-    auto K = k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim});
+    auto K = (num_kv_heads == 1 && k_seq->is_contiguous())
+                 ? k_seq->view({1, kv_len, head_dim})
+                 : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim});
     auto K_T = K->permute({0, 2, 1});
     // V: [num_kv_heads, kv_len, head_dim]
-    auto V = v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim});
+    auto V = (num_kv_heads == 1 && v_seq->is_contiguous())
+                 ? v_seq->view({1, kv_len, head_dim})
+                 : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim});
 
     auto attn_weights = infinilm::runtime::Tensor::empty(
         runtime, {num_kv_heads, ngroup * q_len, kv_len}, Q->dtype());
@@ -189,6 +195,9 @@ infinilm::runtime::Tensor compute_generic_sdpa_single(
         std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0F},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, out);
 
+    if (q_len == 1) {
+        return out->view({1, num_heads, head_dim});
+    }
     return out->view({num_heads, q_len, head_dim})->permute({1, 0, 2})->contiguous(runtime);
 }
 
@@ -197,28 +206,36 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> gather_paged_kv_
     const infinilm::runtime::Tensor &k_cache_layer,
     const infinilm::runtime::Tensor &v_cache_layer,
     const int32_t *req_blocks,
+    size_t kv_start,
     size_t kv_len,
     size_t num_kv_heads,
     size_t head_dim) {
+    const size_t out_len = kv_len - kv_start;
     const size_t block_size = k_cache_layer->size(1);
-    const size_t num_used_blocks = (kv_len + block_size - 1) / block_size;
-    if (num_used_blocks == 1) {
-        const size_t blk = static_cast<size_t>(req_blocks[0]);
-        auto k_seq = k_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, 0, kv_len}});
-        auto v_seq = v_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, 0, kv_len}});
+    const size_t first_block = kv_start / block_size;
+    const size_t last_block = (kv_len - 1) / block_size;
+    if (first_block == last_block) {
+        const size_t blk = static_cast<size_t>(req_blocks[first_block]);
+        const size_t in_blk_start = kv_start - first_block * block_size;
+        auto k_seq = k_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, in_blk_start, out_len}});
+        auto v_seq = v_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, in_blk_start, out_len}});
         return {k_seq, v_seq};
     }
 
-    auto k_seq = infinilm::runtime::Tensor::empty(runtime, {kv_len, num_kv_heads, head_dim}, k_cache_layer->dtype());
-    auto v_seq = infinilm::runtime::Tensor::empty(runtime, {kv_len, num_kv_heads, head_dim}, v_cache_layer->dtype());
-    for (size_t b = 0; b < num_used_blocks; ++b) {
+    auto k_seq = infinilm::runtime::Tensor::empty(runtime, {out_len, num_kv_heads, head_dim}, k_cache_layer->dtype());
+    auto v_seq = infinilm::runtime::Tensor::empty(runtime, {out_len, num_kv_heads, head_dim}, v_cache_layer->dtype());
+    size_t dst_offset = 0;
+    for (size_t b = first_block; b <= last_block; ++b) {
         const size_t blk = static_cast<size_t>(req_blocks[b]);
-        const size_t offset = b * block_size;
-        const size_t take = std::min(block_size, kv_len - offset);
-        auto k_src = k_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, 0, take}});
-        auto v_src = v_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, 0, take}});
-        k_seq->narrow({{0, offset, take}})->copy_from(runtime, k_src);
-        v_seq->narrow({{0, offset, take}})->copy_from(runtime, v_src);
+        const size_t blk_begin = b * block_size;
+        const size_t seg_start = (b == first_block) ? (kv_start - blk_begin) : 0;
+        const size_t seg_end = (b == last_block) ? (kv_len - blk_begin) : block_size;
+        const size_t take = seg_end - seg_start;
+        auto k_src = k_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, seg_start, take}});
+        auto v_src = v_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, seg_start, take}});
+        k_seq->narrow({{0, dst_offset, take}})->copy_from(runtime, k_src);
+        v_seq->narrow({{0, dst_offset, take}})->copy_from(runtime, v_src);
+        dst_offset += take;
     }
     return {k_seq, v_seq};
 }
@@ -313,17 +330,19 @@ infinilm::runtime::Tensor Gemma4Attention::apply_rmsnorm_last_dim_(
 infinilm::runtime::Tensor Gemma4Attention::forward(
     const infinilm::runtime::Tensor &positions,
     const infinilm::runtime::Tensor &hidden_states,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    PagedHostMetadata *host_meta) const {
     if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN) {
         return forward_static_(positions, hidden_states, forward_context);
     }
-    return forward_paged_(positions, hidden_states, forward_context);
+    return forward_paged_(positions, hidden_states, forward_context, host_meta);
 }
 
 infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
     const infinilm::runtime::Tensor &positions,
     const infinilm::runtime::Tensor &hidden_states,
-    global_state::ForwardContext &forward_context) const {
+    global_state::ForwardContext &forward_context,
+    PagedHostMetadata *host_meta) const {
     auto &runtime = forward_context.require_runtime();
     const auto &attn_metadata = forward_context.attn_metadata;
     auto hs_mut = hidden_states;
@@ -420,25 +439,39 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
         // head_dim > 256 (e.g. Gemma 4 full_attention global_head_dim=512):
         // InfiniOps FlashAttn base supports() caps non-MLA head_dim at 256.
         // Gather per-request KV from paged cache and compute exact GQA attention via Gemm + Softmax.
-        auto seqlens_host = read_i32_vec(runtime, total_seqlens);
-        auto bt_host = read_i32_vec(runtime, block_tables);
-        const size_t max_blocks_per_req = block_tables->size(1);
-
-        std::vector<int32_t> q_offs_host;
-        if (is_prefill && attn_metadata.input_offsets.has_value()) {
-            q_offs_host = read_i32_vec(runtime, attn_metadata.input_offsets.value());
-        } else {
-            q_offs_host.resize(num_reqs + 1);
-            for (size_t r = 0; r <= num_reqs; ++r) {
-                q_offs_host[r] = static_cast<int32_t>(r);
+        PagedHostMetadata local_meta;
+        PagedHostMetadata *meta = host_meta ? host_meta : &local_meta;
+        if (!meta->valid) {
+            meta->seqlens = read_i32_vec(runtime, total_seqlens);
+            meta->block_tables = read_i32_vec(runtime, block_tables);
+            meta->max_blocks_per_req = block_tables->size(1);
+            if (is_prefill && attn_metadata.input_offsets.has_value()) {
+                meta->q_offs = read_i32_vec(runtime, attn_metadata.input_offsets.value());
+            } else {
+                meta->q_offs.resize(num_reqs + 1);
+                for (size_t r = 0; r <= num_reqs; ++r) {
+                    meta->q_offs[r] = static_cast<int32_t>(r);
+                }
             }
+            meta->valid = true;
         }
+        const auto &seqlens_host = meta->seqlens;
+        const auto &bt_host = meta->block_tables;
+        const auto &q_offs_host = meta->q_offs;
+        const size_t max_blocks_per_req = meta->max_blocks_per_req;
 
         if (num_reqs == 1) {
             const size_t kv_len = static_cast<size_t>(seqlens_host[0]);
+            size_t kv_start = 0;
+            if (seq_len == 1 && window_size_[0] >= 0) {
+                const size_t max_win = static_cast<size_t>(window_size_[0]) + 1;
+                if (kv_len > max_win) {
+                    kv_start = kv_len - max_win;
+                }
+            }
             auto [k_seq, v_seq] = gather_paged_kv_for_req(
                 runtime, k_cache_layer, v_cache_layer, bt_host.data(),
-                kv_len, num_kv_heads_, head_dim_);
+                kv_start, kv_len, num_kv_heads_, head_dim_);
             attn_output = compute_generic_sdpa_single(
                 runtime, q, k_seq, v_seq, num_heads_, num_kv_heads_, head_dim_,
                 static_cast<float>(kGemma4AttnScale), window_size_);
@@ -449,11 +482,18 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
                 const size_t q_start = static_cast<size_t>(q_offs_host[r]);
                 const size_t q_len = static_cast<size_t>(q_offs_host[r + 1] - q_offs_host[r]);
                 const size_t kv_len = static_cast<size_t>(seqlens_host[r]);
+                size_t kv_start = 0;
+                if (q_len == 1 && window_size_[0] >= 0) {
+                    const size_t max_win = static_cast<size_t>(window_size_[0]) + 1;
+                    if (kv_len > max_win) {
+                        kv_start = kv_len - max_win;
+                    }
+                }
                 auto q_r = q->narrow({{0, q_start, q_len}});
                 auto [k_seq, v_seq] = gather_paged_kv_for_req(
                     runtime, k_cache_layer, v_cache_layer,
                     bt_host.data() + r * max_blocks_per_req,
-                    kv_len, num_kv_heads_, head_dim_);
+                    kv_start, kv_len, num_kv_heads_, head_dim_);
                 auto out_r = compute_generic_sdpa_single(
                     runtime, q_r, k_seq, v_seq, num_heads_, num_kv_heads_, head_dim_,
                     static_cast<float>(kGemma4AttnScale), window_size_);
