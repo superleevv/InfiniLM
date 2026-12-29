@@ -42,13 +42,34 @@ class Gemma4Processor(BasicLLMProcessor):
         self._audio_tower = None
         self._embed_audio = None
 
+    @staticmethod
+    def _detect_vendor_device_type() -> str:
+        if not torch.cuda.is_available():
+            return "cpu"
+        name = torch.cuda.get_device_name(0).lower()
+        if "mars" in name:
+            return "mars"
+        if "metax" in name or "c500" in name or "c550" in name:
+            return "metax"
+        return "cuda"
+
+    def _to_infinicore_tensor(self, tensor: torch.Tensor):
+        if tensor.device.type == "cpu":
+            return infinicore.from_torch(tensor)
+        idx = tensor.device.index if tensor.device.index is not None else 0
+        vendor = self._detect_vendor_device_type()
+        return infinicore.from_torch(tensor, device=infinicore.device(vendor, idx))
+
     def _ensure_vision_loaded(self):
         if self._vision_tower is not None:
             return
         cfg = AutoConfig.from_pretrained(self.model_dir_path)
-        cfg.vision_config._attn_implementation = "eager"
+        vendor = self._detect_vendor_device_type()
+        if vendor == "mars":
+            cfg.vision_config._attn_implementation = "eager"
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.float32
+        dtype = torch.float32 if vendor == "mars" else self.pixel_values_dtype
+        self._vision_compute_dtype = dtype
 
         vision_tower = Gemma4VisionModel(cfg.vision_config).to(device=device, dtype=dtype).eval()
         embed_vision = (
@@ -108,7 +129,8 @@ class Gemma4Processor(BasicLLMProcessor):
         device = next(self._vision_tower.parameters()).device
         dtype = self.pixel_values_dtype
 
-        pv = pixel_values.to(device=device, dtype=torch.float32)
+        compute_dtype = getattr(self, "_vision_compute_dtype", dtype)
+        pv = pixel_values.to(device=device, dtype=compute_dtype)
         pos = image_position_ids.to(device=device)
 
         vision_outputs = self._vision_tower(pixel_values=pv, pixel_position_ids=pos)
@@ -118,7 +140,10 @@ class Gemma4Processor(BasicLLMProcessor):
         k_squared = int((pos.shape[1] // output_length) ** 0.5) ** 2
         non_pad_mask = (pos != -1).all(dim=-1)
         split_sizes = (non_pad_mask.sum(dim=-1) // k_squared).tolist()
-        return [t.detach().to("cpu", dtype=dtype).contiguous() for t in torch.split(pooler_output, split_sizes)]
+        embeds = [t.detach().to(device=device, dtype=dtype).contiguous() for t in torch.split(pooler_output, split_sizes)]
+        if device.type != "cpu":
+            torch.cuda.synchronize(device)
+        return embeds
 
     @torch.no_grad()
     def _encode_audios(
@@ -141,7 +166,9 @@ class Gemma4Processor(BasicLLMProcessor):
         embeds = []
         for idx, exp_len in enumerate(expected_lengths):
             emb = pooler_output[idx, :exp_len, :]
-            embeds.append(emb.detach().to("cpu", dtype=dtype).contiguous())
+            embeds.append(emb.detach().to(device=device, dtype=dtype).contiguous())
+        if device.type != "cpu":
+            torch.cuda.synchronize(device)
         return embeds
 
     @staticmethod
@@ -299,7 +326,7 @@ class Gemma4Processor(BasicLLMProcessor):
                     continue
                 if int(bound[0]) < num_cached:
                     raise RuntimeError("Gemma4 cannot partially cache a multimodal span")
-                pixel_values.append(infinicore.from_torch(img_emb))
+                pixel_values.append(self._to_infinicore_tensor(img_emb))
                 bounds.append(infinicore.from_torch(bound - num_cached))
                 request_ids.append(request_id)
 
