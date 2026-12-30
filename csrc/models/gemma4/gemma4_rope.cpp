@@ -165,4 +165,35 @@ infinilm::runtime::Tensor Gemma4RoPE::forward(infinilm::runtime::Runtime &runtim
     return y;
 }
 
+void Gemma4RoPE::forward_qk(infinilm::runtime::Runtime &runtime,
+                            infinilm::runtime::Tensor &q,
+                            infinilm::runtime::Tensor &k,
+                            const infinilm::runtime::Tensor &positions,
+                            bool in_place) const {
+    runtime.assertOwnerThread();
+    if (!cos_sin_cache_) {
+        q = forward(runtime, q, positions, in_place);
+        k = forward(runtime, k, positions, in_place);
+        return;
+    }
+    infinilm::runtime::Tensor q_out = q;
+    infinilm::runtime::Tensor k_out = k;
+    if (!in_place) {
+        q_out = infinilm::runtime::Tensor::empty(runtime, q->shape(), q->dtype());
+        k_out = infinilm::runtime::Tensor::empty(runtime, k->shape(), k->dtype());
+        infinilm::execution::submit<infini::ops::Copy>(
+            runtime, infini::ops::Config::Automatic(), q, false, q_out);
+        infinilm::execution::submit<infini::ops::Copy>(
+            runtime, infini::ops::Config::Automatic(), k, false, k_out);
+    }
+    infinilm::execution::submit<infini::ops::RotaryEmbedding>(
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+        infini::ops::Config::Automatic(),
+        positions, q_out, std::optional<infinilm::runtime::Tensor>{k_out}, cos_sin_cache_,
+        static_cast<int64_t>(head_dim_), true /* is_neox */, int64_t{0}, false);
+    INFINILM_TRACE_OP(RotaryEmbedding, q_out);
+    q = std::move(q_out);
+    k = std::move(k_out);
+}
+
 } // namespace infinilm::models::gemma4

@@ -76,6 +76,32 @@ infinilm::runtime::Tensor apply_gelu(infinilm::runtime::Runtime &runtime,
     return out;
 }
 
+void add_into(infinilm::runtime::Runtime &runtime,
+              const infinilm::runtime::Tensor &a,
+              const infinilm::runtime::Tensor &b,
+              infinilm::runtime::Tensor &out) {
+    infinilm::execution::submit<infini::ops::Add>(
+        runtime, infini::ops::Config::Automatic(),
+        a, b, out);
+}
+
+void mul_into(infinilm::runtime::Runtime &runtime,
+              const infinilm::runtime::Tensor &a,
+              const infinilm::runtime::Tensor &b,
+              infinilm::runtime::Tensor &out) {
+    infinilm::execution::submit<infini::ops::Mul>(
+        runtime, infini::ops::Config::Automatic(),
+        a, b, out);
+}
+
+void gelu_inplace(infinilm::runtime::Runtime &runtime,
+                  infinilm::runtime::Tensor &x,
+                  const std::string &approx) {
+    infinilm::execution::submit<infini::ops::Gelu>(
+        runtime, infini::ops::Config::Automatic(),
+        x, approx, x);
+}
+
 infinilm::runtime::Tensor apply_rmsnorm_2d(infinilm::runtime::Runtime &runtime,
                                            const infinilm::runtime::Tensor &x,
                                            const layers::RMSNorm &norm) {
@@ -138,9 +164,9 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
         gate = gate_raw->is_contiguous() ? gate_raw : gate_raw->contiguous(runtime);
         up = up_raw->is_contiguous() ? up_raw : up_raw->contiguous(runtime);
     }
-    auto act = apply_gelu(runtime, gate, gelu_approx_);
-    auto gated = mul_tensors(runtime, act, up);
-    return down_proj_->forward(runtime, gated);
+    gelu_inplace(runtime, gate, gelu_approx_);
+    mul_into(runtime, gate, up, gate);
+    return down_proj_->forward(runtime, gate);
 }
 
 Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
@@ -200,29 +226,32 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     h = self_attn_->forward(positions, h, forward_context, host_meta);
     h = apply_rmsnorm_2d(runtime, h, *post_attention_layernorm_);
 
-    auto out = add_tensors(runtime, residual, h);
+    add_into(runtime, residual, h, h);
+    auto out = std::move(h);
 
     // 2. Feed-forward block
     residual = out;
     h = apply_rmsnorm_2d(runtime, out, *pre_feedforward_layernorm_);
     h = mlp_->forward(runtime, h);
     h = apply_rmsnorm_2d(runtime, h, *post_feedforward_layernorm_);
-    out = add_tensors(runtime, residual, h);
+    add_into(runtime, residual, h, h);
+    out = std::move(h);
 
     // 3. Per-Layer Embedding (PLE) residual block
     if (hidden_size_per_layer_input_ > 0 && per_layer_input) {
         residual = out;
         auto out_mut = out;
         auto gate = per_layer_input_gate_->forward(runtime, out_mut);
-        gate = apply_gelu(runtime, gate, gelu_approx_);
-        auto gated = mul_tensors(runtime, gate, per_layer_input);
-        auto proj = per_layer_projection_->forward(runtime, gated);
+        gelu_inplace(runtime, gate, gelu_approx_);
+        mul_into(runtime, gate, per_layer_input, gate);
+        auto proj = per_layer_projection_->forward(runtime, gate);
         proj = apply_rmsnorm_2d(runtime, proj, *post_per_layer_input_norm_);
-        out = add_tensors(runtime, residual, proj);
+        add_into(runtime, residual, proj, proj);
+        out = std::move(proj);
     }
 
     // 4. Layer scalar
-    out = mul_tensors(runtime, out, layer_scalar_.tensor());
+    mul_into(runtime, out, layer_scalar_.tensor(), out);
     return out;
 }
 

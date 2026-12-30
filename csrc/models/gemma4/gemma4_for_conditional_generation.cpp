@@ -133,17 +133,15 @@ InfinilmModel::Output Gemma4CausalLMBase<BackboneT>::forward(
 
     auto logits = lm_head_->forward(runtime, lm_head_input);
     if (final_logit_softcapping_ > 0.0) {
-        auto scaled = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, infini::ops::Config::Automatic(),
-            logits, inv_softcap_tensor_, scaled);
-        auto tanhed = infinilm::runtime::Tensor::empty(runtime, logits->shape(), logits->dtype());
+            logits, inv_softcap_tensor_, logits);
         infinilm::execution::submit<infini::ops::Tanh>(
             runtime, infini::ops::Config::Automatic(),
-            scaled, tanhed);
+            logits, logits);
         infinilm::execution::submit<infini::ops::Mul>(
             runtime, infini::ops::Config::Automatic(),
-            tanhed, softcap_tensor_, logits);
+            logits, softcap_tensor_, logits);
     }
 
     return {logits, hidden_states};

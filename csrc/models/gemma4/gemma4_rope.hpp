@@ -19,6 +19,12 @@ public:
                                       const infinilm::runtime::Tensor &positions,
                                       bool in_place = false) const;
 
+    void forward_qk(infinilm::runtime::Runtime &runtime,
+                    infinilm::runtime::Tensor &q,
+                    infinilm::runtime::Tensor &k,
+                    const infinilm::runtime::Tensor &positions,
+                    bool in_place = true) const;
+
     size_t head_dim() const { return head_dim_; }
 
 private:

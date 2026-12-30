@@ -414,7 +414,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
         q = q_proj_->forward(runtime, hs_mut)->view({seq_len, num_heads_, head_dim_});
     }
     q = apply_rmsnorm_last_dim_(runtime, q, q_norm_->weight());
-    q = rope_->forward(runtime, q, positions, true);
 
     auto &kv_cache = forward_context.kv_cache_vec.at(layer_spec_.kv_source_layer_idx);
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
@@ -429,7 +428,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
         }
 
         auto k = apply_rmsnorm_last_dim_(runtime, k_raw, k_norm_->weight());
-        k = rope_->forward(runtime, k, positions, true);
+        rope_->forward_qk(runtime, q, k, positions, true);
 
         auto v = apply_rmsnorm_last_dim_(runtime, v_raw, v_norm_ones_);
 
@@ -452,6 +451,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
                 start += count;
             }
         }
+    } else {
+        q = rope_->forward(runtime, q, positions, true);
     }
 
     const auto &total_seqlens = attn_metadata.total_sequence_lengths.value();
@@ -631,7 +632,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_(
     }
     q = apply_rmsnorm_last_dim_(runtime, q, q_norm_->weight());
     auto pos_flat = positions->ndim() == 2 ? positions->view({batch_size * seq_len}) : positions;
-    q = rope_->forward(runtime, q, pos_flat, true);
 
     const size_t cache_pos = read_first_i32(
         runtime, attn_metadata.first_past_sequence_length, attn_metadata.past_sequence_lengths);
@@ -652,7 +652,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_(
         }
 
         auto k = apply_rmsnorm_last_dim_(runtime, k_raw, k_norm_->weight());
-        k = rope_->forward(runtime, k, pos_flat, true);
+        rope_->forward_qk(runtime, q, k, pos_flat, true);
         auto v = apply_rmsnorm_last_dim_(runtime, v_raw, v_norm_ones_);
 
         auto k_bhsd = k->view({batch_size, seq_len, num_kv_heads_, head_dim_})->permute({0, 2, 1, 3})->contiguous(runtime);
@@ -660,6 +660,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_(
 
         k_cache_full->narrow({{0, 0, batch_size}, {2, cache_pos, seq_len}})->copy_from(runtime, k_bhsd);
         v_cache_full->narrow({{0, 0, batch_size}, {2, cache_pos, seq_len}})->copy_from(runtime, v_bhsd);
+    } else {
+        q = rope_->forward(runtime, q, pos_flat, true);
     }
 
     constexpr double kGemma4AttnScale = 1.0;
