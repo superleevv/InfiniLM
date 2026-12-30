@@ -54,11 +54,9 @@ class Gemma4Processor(BasicLLMProcessor):
         return "cuda"
 
     def _to_infinicore_tensor(self, tensor: torch.Tensor):
-        if tensor.device.type == "cpu":
-            return infinicore.from_torch(tensor)
-        idx = tensor.device.index if tensor.device.index is not None else 0
-        vendor = self._detect_vendor_device_type()
-        return infinicore.from_torch(tensor, device=infinicore.device(vendor, idx))
+        if tensor.device.type != "cpu":
+            tensor = tensor.detach().cpu().contiguous()
+        return infinicore.from_torch(tensor)
 
     def _ensure_vision_loaded(self):
         if self._vision_tower is not None:
