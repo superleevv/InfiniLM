@@ -254,20 +254,41 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> gather_paged_kv_
         return {k_seq, v_seq};
     }
 
+    const bool cache_contig = k_cache_layer->is_contiguous() && v_cache_layer->is_contiguous();
+    auto slice_run = [&](const infinilm::runtime::Tensor &cache, size_t first_phys, size_t run_blocks,
+                         size_t seg_start, size_t take) {
+        if (run_blocks == 1) {
+            return cache->narrow({{0, first_phys, 1}})->squeeze(0)->narrow({{0, seg_start, take}});
+        }
+        return cache->narrow({{0, first_phys, run_blocks}})
+            ->view({run_blocks * block_size, num_kv_heads, head_dim})
+            ->narrow({{0, seg_start, take}});
+    };
+
     auto k_seq = infinilm::runtime::Tensor::empty(runtime, {out_len, num_kv_heads, head_dim}, k_cache_layer->dtype());
     auto v_seq = infinilm::runtime::Tensor::empty(runtime, {out_len, num_kv_heads, head_dim}, v_cache_layer->dtype());
     size_t dst_offset = 0;
-    for (size_t b = first_block; b <= last_block; ++b) {
-        const size_t blk = static_cast<size_t>(req_blocks[b]);
-        const size_t blk_begin = b * block_size;
-        const size_t seg_start = (b == first_block) ? (kv_start - blk_begin) : 0;
-        const size_t seg_end = (b == last_block) ? (kv_len - blk_begin) : block_size;
+    size_t b = first_block;
+    while (b <= last_block) {
+        size_t run_end = b;
+        if (cache_contig) {
+            while (run_end + 1 <= last_block && req_blocks[run_end + 1] == req_blocks[run_end] + 1) {
+                ++run_end;
+            }
+        }
+        const size_t first_phys = static_cast<size_t>(req_blocks[b]);
+        const size_t run_blocks = run_end - b + 1;
+        const size_t seg_start = (b == first_block) ? (kv_start - b * block_size) : 0;
+        const size_t seg_end = (run_end == last_block)
+                                   ? ((run_blocks - 1) * block_size + (kv_len - run_end * block_size))
+                                   : (run_blocks * block_size);
         const size_t take = seg_end - seg_start;
-        auto k_src = k_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, seg_start, take}});
-        auto v_src = v_cache_layer->narrow({{0, blk, 1}})->squeeze(0)->narrow({{0, seg_start, take}});
+        auto k_src = slice_run(k_cache_layer, first_phys, run_blocks, seg_start, take);
+        auto v_src = slice_run(v_cache_layer, first_phys, run_blocks, seg_start, take);
         k_seq->narrow({{0, dst_offset, take}})->copy_from(runtime, k_src);
         v_seq->narrow({{0, dst_offset, take}})->copy_from(runtime, v_src);
         dst_offset += take;
+        b = run_end + 1;
     }
     return {k_seq, v_seq};
 }
