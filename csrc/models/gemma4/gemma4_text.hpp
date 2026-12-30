@@ -5,6 +5,7 @@
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../layers/embedding/embedding.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
@@ -33,8 +34,7 @@ public:
 
 private:
     std::string gelu_approx_{"tanh"};
-    std::shared_ptr<layers::linear::ColumnParallelLinear> gate_proj_;
-    std::shared_ptr<layers::linear::ColumnParallelLinear> up_proj_;
+    std::shared_ptr<layers::linear::GateUpParallelLinear> gate_up_proj_;
     std::shared_ptr<layers::linear::RowParallelLinear> down_proj_;
 };
 

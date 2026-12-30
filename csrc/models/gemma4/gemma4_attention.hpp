@@ -3,6 +3,7 @@
 #include "../../backends/attention_backends.hpp"
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../global_state/forward_context.hpp"
+#include "../../layers/linear/fused_linear.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
@@ -28,6 +29,7 @@ struct PagedHostMetadata {
     size_t max_blocks_per_req{0};
     bool valid{false};
     std::unordered_map<size_t, CachedPagedKV> cached_kv_by_source;
+    std::unordered_map<uint64_t, infinilm::runtime::Tensor> cached_attn_masks;
 };
 
 class Gemma4Attention : public infinilm::weights::ModelWeights {
@@ -72,6 +74,7 @@ private:
     infinilm::runtime::Device device_;
 
     std::shared_ptr<Gemma4RoPE> rope_;
+    std::shared_ptr<layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> k_proj_;
     std::shared_ptr<layers::linear::ColumnParallelLinear> v_proj_;

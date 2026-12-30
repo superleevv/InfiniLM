@@ -108,14 +108,13 @@ Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
     : gelu_approx_(resolve_gelu_approx(hidden_activation)) {
     const size_t tp_size = static_cast<size_t>(rank_info.tp_size);
     const size_t tp_rank = static_cast<size_t>(rank_info.tp_rank);
-    gate_proj_ = this->bind_child(
-        "gate_proj",
-        std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, intermediate_size, false, dtype, tp_rank, tp_size));
-    up_proj_ = this->bind_child(
-        "up_proj",
-        std::make_shared<layers::linear::ColumnParallelLinear>(
-            runtime, hidden_size, intermediate_size, false, dtype, tp_rank, tp_size));
+    auto register_fn = [this](const std::string &n, infinilm::weights::Weight p) {
+        this->bind_weight(n, std::move(p));
+    };
+    auto no_quant = std::make_shared<infinilm::quantization::NoneQuantization>();
+    gate_up_proj_ = std::make_shared<layers::linear::GateUpParallelLinear>(
+        runtime, hidden_size, intermediate_size, "gate_proj", "up_proj", register_fn,
+        no_quant, false, dtype, rank_info);
     down_proj_ = this->bind_child(
         "down_proj",
         std::make_shared<layers::linear::RowParallelLinear>(
@@ -125,8 +124,20 @@ Gemma4MLP::Gemma4MLP(infinilm::runtime::Runtime &runtime,
 infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime,
                                              const infinilm::runtime::Tensor &x) const {
     auto x_mut = x;
-    auto gate = gate_proj_->forward(runtime, x_mut);
-    auto up = up_proj_->forward(runtime, x_mut);
+    infinilm::runtime::Tensor gate;
+    infinilm::runtime::Tensor up;
+    if (x->ndim() == 3 && x->size(0) == 1 && x->size(1) == 1) {
+        auto out = gate_up_proj_->forward(runtime, x_mut);
+        const size_t total = out->size(2);
+        const size_t half = total / 2;
+        auto flat = out->view({total});
+        gate = flat->narrow({{0, 0, half}})->view({1, 1, half});
+        up = flat->narrow({{0, half, half}})->view({1, 1, half});
+    } else {
+        auto [gate_raw, up_raw] = gate_up_proj_->forward_split(runtime, x_mut);
+        gate = gate_raw->is_contiguous() ? gate_raw : gate_raw->contiguous(runtime);
+        up = up_raw->is_contiguous() ? up_raw : up_raw->contiguous(runtime);
+    }
     auto act = apply_gelu(runtime, gate, gelu_approx_);
     auto gated = mul_tensors(runtime, act, up);
     return down_proj_->forward(runtime, gated);
