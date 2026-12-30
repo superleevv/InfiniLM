@@ -188,6 +188,7 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     auto h = apply_rmsnorm_2d(runtime, hidden_states, *input_layernorm_);
     h = self_attn_->forward(positions, h, forward_context, host_meta);
     h = apply_rmsnorm_2d(runtime, h, *post_attention_layernorm_);
+
     auto out = add_tensors(runtime, residual, h);
 
     // 2. Feed-forward block
@@ -317,14 +318,20 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
     const size_t s = hidden_states->size(1);
     const size_t ple_dim = spec_.hidden_size_per_layer_input;
     PagedHostMetadata host_meta;
+    const bool zero_copy_ple = (ple_dim > 0 && per_layer_inputs && b == 1 && s == 1
+                                && per_layer_inputs->is_contiguous());
+    auto ple_2d = zero_copy_ple
+                      ? per_layer_inputs->view({spec_.num_hidden_layers, ple_dim})
+                      : infinilm::runtime::Tensor{};
 
     for (size_t i = 0; i < spec_.num_hidden_layers; ++i) {
         infinilm::runtime::Tensor pli;
         if (ple_dim > 0 && per_layer_inputs) {
-            pli = per_layer_inputs->narrow({{2, i, 1}})->squeeze(2)->contiguous(runtime);
-            // Shape: [b, s, ple_dim]
-            (void)b;
-            (void)s;
+            if (zero_copy_ple) {
+                pli = ple_2d->narrow({{0, i, 1}})->view({1, 1, ple_dim});
+            } else {
+                pli = per_layer_inputs->narrow({{2, i, 1}})->squeeze(2)->contiguous(runtime);
+            }
         }
         hidden_states = layers_[i]->forward(positions, hidden_states, pli, forward_context, &host_meta);
     }

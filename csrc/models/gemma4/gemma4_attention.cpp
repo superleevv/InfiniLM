@@ -107,9 +107,10 @@ infinilm::runtime::Tensor compute_generic_sdpa_single(
     size_t num_kv_heads,
     size_t head_dim,
     float scale,
-    const std::vector<int64_t> &window_size) {
+    const std::vector<int64_t> &window_size,
+    bool kv_already_hsd = false) {
     const size_t q_len = q_seq->size(0);
-    const size_t kv_len = k_seq->size(0);
+    const size_t kv_len = kv_already_hsd ? k_seq->size(1) : k_seq->size(0);
     if (q_len > kv_len) {
         throw std::invalid_argument("Gemma4Attention generic SDPA requires q_len <= kv_len");
     }
@@ -120,14 +121,18 @@ infinilm::runtime::Tensor compute_generic_sdpa_single(
                  ? q_seq->view({num_kv_heads, ngroup, head_dim})
                  : q_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, ngroup * q_len, head_dim});
     // K: [num_kv_heads, kv_len, head_dim] -> K_T: [num_kv_heads, head_dim, kv_len]
-    auto K = (num_kv_heads == 1 && k_seq->is_contiguous())
-                 ? k_seq->view({1, kv_len, head_dim})
-                 : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim});
+    auto K = kv_already_hsd
+                 ? k_seq
+                 : ((num_kv_heads == 1 && k_seq->is_contiguous())
+                        ? k_seq->view({1, kv_len, head_dim})
+                        : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim}));
     auto K_T = K->permute({0, 2, 1});
     // V: [num_kv_heads, kv_len, head_dim]
-    auto V = (num_kv_heads == 1 && v_seq->is_contiguous())
-                 ? v_seq->view({1, kv_len, head_dim})
-                 : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim});
+    auto V = kv_already_hsd
+                 ? v_seq
+                 : ((num_kv_heads == 1 && v_seq->is_contiguous())
+                        ? v_seq->view({1, kv_len, head_dim})
+                        : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim}));
 
     auto attn_weights = infinilm::runtime::Tensor::empty(
         runtime, {num_kv_heads, ngroup * q_len, kv_len}, Q->dtype());
@@ -469,12 +474,33 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
                     kv_start = kv_len - max_win;
                 }
             }
-            auto [k_seq, v_seq] = gather_paged_kv_for_req(
-                runtime, k_cache_layer, v_cache_layer, bt_host.data(),
-                kv_start, kv_len, num_kv_heads_, head_dim_);
+            infinilm::runtime::Tensor k_hsd;
+            infinilm::runtime::Tensor v_hsd;
+            const size_t src_idx = layer_spec_.kv_source_layer_idx;
+            auto it = meta->cached_kv_by_source.find(src_idx);
+            if (it != meta->cached_kv_by_source.end()
+                && it->second.kv_start == kv_start
+                && it->second.kv_len == kv_len) {
+                k_hsd = it->second.k;
+                v_hsd = it->second.v;
+            } else {
+                auto [k_seq, v_seq] = gather_paged_kv_for_req(
+                    runtime, k_cache_layer, v_cache_layer, bt_host.data(),
+                    kv_start, kv_len, num_kv_heads_, head_dim_);
+                const size_t out_len = kv_len - kv_start;
+                k_hsd = (num_kv_heads_ == 1 && k_seq->is_contiguous())
+                            ? k_seq->view({1, out_len, head_dim_})
+                            : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_});
+                v_hsd = (num_kv_heads_ == 1 && v_seq->is_contiguous())
+                            ? v_seq->view({1, out_len, head_dim_})
+                            : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_});
+                if (host_meta != nullptr) {
+                    meta->cached_kv_by_source[src_idx] = CachedPagedKV{k_hsd, v_hsd, kv_start, kv_len};
+                }
+            }
             attn_output = compute_generic_sdpa_single(
-                runtime, q, k_seq, v_seq, num_heads_, num_kv_heads_, head_dim_,
-                static_cast<float>(kGemma4AttnScale), window_size_);
+                runtime, q, k_hsd, v_hsd, num_heads_, num_kv_heads_, head_dim_,
+                static_cast<float>(kGemma4AttnScale), window_size_, /*kv_already_hsd=*/true);
         } else {
             attn_output = infinilm::runtime::Tensor::empty(
                 runtime, {seq_len, num_heads_, head_dim_}, q->dtype());

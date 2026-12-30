@@ -9,9 +9,17 @@
 #include "gemma4_config.hpp"
 #include "gemma4_rope.hpp"
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace infinilm::models::gemma4 {
+
+struct CachedPagedKV {
+    infinilm::runtime::Tensor k; // [num_kv_heads, out_len, head_dim]
+    infinilm::runtime::Tensor v; // [num_kv_heads, out_len, head_dim]
+    size_t kv_start{0};
+    size_t kv_len{0};
+};
 
 struct PagedHostMetadata {
     std::vector<int32_t> seqlens;
@@ -19,6 +27,7 @@ struct PagedHostMetadata {
     std::vector<int32_t> q_offs;
     size_t max_blocks_per_req{0};
     bool valid{false};
+    std::unordered_map<size_t, CachedPagedKV> cached_kv_by_source;
 };
 
 class Gemma4Attention : public infinilm::weights::ModelWeights {
