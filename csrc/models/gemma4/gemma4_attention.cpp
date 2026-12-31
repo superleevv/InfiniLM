@@ -265,6 +265,25 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> gather_paged_kv_
             ->narrow({{0, seg_start, take}});
     };
 
+    if (cache_contig) {
+        bool all_contig = true;
+        for (size_t i = first_block; i < last_block; ++i) {
+            if (req_blocks[i + 1] != req_blocks[i] + 1) {
+                all_contig = false;
+                break;
+            }
+        }
+        if (all_contig) {
+            const size_t first_phys = static_cast<size_t>(req_blocks[first_block]);
+            const size_t run_blocks = last_block - first_block + 1;
+            const size_t seg_start = kv_start - first_block * block_size;
+            return {
+                slice_run(k_cache_layer, first_phys, run_blocks, seg_start, out_len),
+                slice_run(v_cache_layer, first_phys, run_blocks, seg_start, out_len),
+            };
+        }
+    }
+
     auto k_seq = infinilm::runtime::Tensor::empty(runtime, {out_len, num_kv_heads, head_dim}, k_cache_layer->dtype());
     auto v_seq = infinilm::runtime::Tensor::empty(runtime, {out_len, num_kv_heads, head_dim}, v_cache_layer->dtype());
     size_t dst_offset = 0;
@@ -434,7 +453,14 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
     } else {
         q = q_proj_->forward(runtime, hs_mut)->view({seq_len, num_heads_, head_dim_});
     }
-    q = apply_rmsnorm_last_dim_(runtime, q, q_norm_->weight());
+    if (q->is_contiguous()) {
+        auto q_flat = q->view({q->numel() / head_dim_, head_dim_});
+        infinilm::execution::submit<infini::ops::RmsNorm>(
+            runtime, infini::ops::Config::Automatic(),
+            q_flat, q_norm_->weight(), static_cast<float>(rms_norm_eps_), q_flat);
+    } else {
+        q = apply_rmsnorm_last_dim_(runtime, q, q_norm_->weight());
+    }
 
     auto &kv_cache = forward_context.kv_cache_vec.at(layer_spec_.kv_source_layer_idx);
     auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
@@ -448,10 +474,28 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
                         : v_proj_->forward(runtime, hs_mut)->view({seq_len, num_kv_heads_, head_dim_});
         }
 
-        auto k = apply_rmsnorm_last_dim_(runtime, k_raw, k_norm_->weight());
+        infinilm::runtime::Tensor k;
+        if (!layer_spec_.use_k_eq_v && k_raw->is_contiguous()) {
+            auto k_flat = k_raw->view({k_raw->numel() / head_dim_, head_dim_});
+            infinilm::execution::submit<infini::ops::RmsNorm>(
+                runtime, infini::ops::Config::Automatic(),
+                k_flat, k_norm_->weight(), static_cast<float>(rms_norm_eps_), k_flat);
+            k = k_raw;
+        } else {
+            k = apply_rmsnorm_last_dim_(runtime, k_raw, k_norm_->weight());
+        }
         rope_->forward_qk(runtime, q, k, positions, true);
 
-        auto v = apply_rmsnorm_last_dim_(runtime, v_raw, v_norm_ones_);
+        infinilm::runtime::Tensor v;
+        if (v_raw->is_contiguous()) {
+            auto v_flat = v_raw->view({v_raw->numel() / head_dim_, head_dim_});
+            infinilm::execution::submit<infini::ops::RmsNorm>(
+                runtime, infini::ops::Config::Automatic(),
+                v_flat, v_norm_ones_, static_cast<float>(rms_norm_eps_), v_flat);
+            v = v_raw;
+        } else {
+            v = apply_rmsnorm_last_dim_(runtime, v_raw, v_norm_ones_);
+        }
 
         const auto &slot_mapping = attn_metadata.slot_mapping.value();
         const auto paged_config = infinilm::execution::paged_cache_checks::validate(
@@ -573,10 +617,14 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
                 const size_t out_len = kv_len - kv_start;
                 k_hsd = (num_kv_heads_ == 1 && k_seq->is_contiguous())
                             ? k_seq->view({1, out_len, head_dim_})
-                            : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_});
+                            : (k_seq->is_contiguous()
+                                   ? k_seq->permute({1, 0, 2})
+                                   : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_}));
                 v_hsd = (num_kv_heads_ == 1 && v_seq->is_contiguous())
                             ? v_seq->view({1, out_len, head_dim_})
-                            : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_});
+                            : (v_seq->is_contiguous()
+                                   ? v_seq->permute({1, 0, 2})
+                                   : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_}));
                 if (host_meta != nullptr) {
                     meta->cached_kv_by_source[src_idx] = CachedPagedKV{k_hsd, v_hsd, kv_start, kv_len};
                 }

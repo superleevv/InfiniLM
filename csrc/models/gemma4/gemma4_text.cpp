@@ -116,6 +116,39 @@ infinilm::runtime::Tensor apply_rmsnorm_2d(infinilm::runtime::Runtime &runtime,
     return flat_out->view(orig_shape);
 }
 
+void apply_rmsnorm_2d_inplace(infinilm::runtime::Runtime &runtime,
+                              infinilm::runtime::Tensor &x,
+                              const layers::RMSNorm &norm) {
+    const auto orig_shape = x->shape();
+    const size_t dim = orig_shape.back();
+    const size_t rows = x->numel() / dim;
+    if (!x->is_contiguous()) {
+        x = x->contiguous(runtime);
+    }
+    auto flat = x->view({rows, dim});
+    infinilm::execution::submit<infini::ops::RmsNorm>(
+        runtime, infini::ops::Config::Automatic(),
+        flat, norm.weight(), static_cast<float>(norm.eps()), flat);
+}
+
+void apply_fused_add_rmsnorm_2d(infinilm::runtime::Runtime &runtime,
+                                infinilm::runtime::Tensor &x,
+                                infinilm::runtime::Tensor &residual,
+                                const layers::RMSNorm &norm) {
+    const auto orig_shape = x->shape();
+    const size_t dim = orig_shape.back();
+    const size_t rows = x->numel() / dim;
+    if (!x->is_contiguous()) {
+        x = x->contiguous(runtime);
+    }
+    if (!residual->is_contiguous()) {
+        residual = residual->contiguous(runtime);
+    }
+    auto x_2d = x->view({rows, dim});
+    auto r_2d = residual->view({rows, dim});
+    norm.forward_inplace(runtime, x_2d, r_2d);
+}
+
 std::string resolve_gelu_approx(const std::string &act) {
     if (act == "gelu_pytorch_tanh" || act == "gelu_new" || act == "gelu_fast") {
         return "tanh";
@@ -224,30 +257,25 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
     auto residual = hidden_states;
     auto h = apply_rmsnorm_2d(runtime, hidden_states, *input_layernorm_);
     h = self_attn_->forward(positions, h, forward_context, host_meta);
-    h = apply_rmsnorm_2d(runtime, h, *post_attention_layernorm_);
-
-    add_into(runtime, residual, h, h);
-    auto out = std::move(h);
+    apply_rmsnorm_2d_inplace(runtime, h, *post_attention_layernorm_);
+    // Fuse residual add + pre_feedforward_layernorm: residual += h; h = rmsnorm(residual)
+    apply_fused_add_rmsnorm_2d(runtime, h, residual, *pre_feedforward_layernorm_);
+    auto out = residual;
 
     // 2. Feed-forward block
-    residual = out;
-    h = apply_rmsnorm_2d(runtime, out, *pre_feedforward_layernorm_);
     h = mlp_->forward(runtime, h);
-    h = apply_rmsnorm_2d(runtime, h, *post_feedforward_layernorm_);
-    add_into(runtime, residual, h, h);
-    out = std::move(h);
+    apply_rmsnorm_2d_inplace(runtime, h, *post_feedforward_layernorm_);
+    add_into(runtime, out, h, out);
 
     // 3. Per-Layer Embedding (PLE) residual block
     if (hidden_size_per_layer_input_ > 0 && per_layer_input) {
-        residual = out;
         auto out_mut = out;
         auto gate = per_layer_input_gate_->forward(runtime, out_mut);
         gelu_inplace(runtime, gate, gelu_approx_);
         mul_into(runtime, gate, per_layer_input, gate);
         auto proj = per_layer_projection_->forward(runtime, gate);
-        proj = apply_rmsnorm_2d(runtime, proj, *post_per_layer_input_norm_);
-        add_into(runtime, residual, proj, proj);
-        out = std::move(proj);
+        apply_rmsnorm_2d_inplace(runtime, proj, *post_per_layer_input_norm_);
+        add_into(runtime, out, proj, out);
     }
 
     // 4. Layer scalar
@@ -316,7 +344,8 @@ infinilm::runtime::Tensor Gemma4TextModel::embed_tokens(
     const infinilm::runtime::Tensor &input_ids,
     infinilm::runtime::Runtime &runtime) const {
     auto embeds = embed_tokens_->forward(runtime, input_ids);
-    return mul_tensors(runtime, embeds, embed_scale_tensor_);
+    mul_into(runtime, embeds, embed_scale_tensor_, embeds);
+    return embeds;
 }
 
 infinilm::runtime::Tensor Gemma4TextModel::compute_per_layer_inputs(
@@ -333,17 +362,20 @@ infinilm::runtime::Tensor Gemma4TextModel::compute_per_layer_inputs(
 
     auto ie_mut = inputs_embeds;
     auto proj = per_layer_model_projection_->forward(runtime, ie_mut);
-    proj = mul_tensors(runtime, proj, ple_proj_scale_tensor_);
-    auto proj_2d = apply_rmsnorm_2d(runtime, proj->view({b * s * nl, ple_dim}), *per_layer_projection_norm_);
+    mul_into(runtime, proj, ple_proj_scale_tensor_, proj);
+    auto proj_2d = proj->view({b * s * nl, ple_dim});
+    apply_rmsnorm_2d_inplace(runtime, proj_2d, *per_layer_projection_norm_);
 
     if (!input_ids) {
         return proj_2d->view({b, s, nl, ple_dim});
     }
 
     auto tok_ple = embed_tokens_per_layer_->forward(runtime, input_ids);
-    auto tok_ple_2d = mul_tensors(runtime, tok_ple, ple_embed_scale_tensor_)->view({b * s * nl, ple_dim});
-    auto combined_2d = add_tensors(runtime, proj_2d, tok_ple_2d);
-    return mul_tensors(runtime, combined_2d, ple_combine_scale_tensor_)->view({b, s, nl, ple_dim});
+    mul_into(runtime, tok_ple, ple_embed_scale_tensor_, tok_ple);
+    auto tok_ple_2d = tok_ple->view({b * s * nl, ple_dim});
+    add_into(runtime, proj_2d, tok_ple_2d, proj_2d);
+    mul_into(runtime, proj_2d, ple_combine_scale_tensor_, proj_2d);
+    return proj_2d->view({b, s, nl, ple_dim});
 }
 
 infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
