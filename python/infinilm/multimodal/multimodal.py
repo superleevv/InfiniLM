@@ -53,7 +53,9 @@ def _decode_audio_ffmpeg(src: Union[str, bytes], target_sr: int = 16000) -> np.n
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed to decode audio: {proc.stderr.decode('utf-8', errors='ignore')}")
+        raise RuntimeError(
+            f"ffmpeg failed to decode audio: {proc.stderr.decode('utf-8', errors='ignore')}"
+        )
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
@@ -133,7 +135,9 @@ def resolve_multimodal_inputs(messages: Union[List[dict], dict]):
                 audios.append(audio)
                 audio_urls.append(audio_id)
             else:
-                raise NotImplementedError(f"Unsupported multimodal input type: {item.get('type')}")
+                raise NotImplementedError(
+                    f"Unsupported multimodal input type: {item.get('type')}"
+                )
 
     return {
         "images": images,

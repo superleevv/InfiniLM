@@ -109,7 +109,9 @@ inline uint16_t f32_to_fp16(float f) {
     int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
     uint32_t mant = u & 0x007FFFFFu;
     if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
+        if (exp < -10) {
+            return static_cast<uint16_t>(sign);
+        }
         mant |= 0x00800000u;
         uint32_t shift = static_cast<uint32_t>(14 - exp);
         uint32_t half = 1u << (shift - 1);
@@ -117,7 +119,9 @@ inline uint16_t f32_to_fp16(float f) {
         return static_cast<uint16_t>(sign | ((mant + half - 1u + lsb) >> shift));
     }
     if (exp >= 31) {
-        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            return static_cast<uint16_t>(sign | 0x7E00u);
+        }
         return static_cast<uint16_t>(sign | 0x7C00u);
     }
     uint32_t lsb = (mant >> 13) & 1u;

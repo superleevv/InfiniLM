@@ -21,19 +21,23 @@ from .basic_llm_processor import BasicLLMProcessor
 class Gemma4Processor(BasicLLMProcessor):
     def __init__(self, model_dir_path: str):
         self.model_dir_path = model_dir_path
-        with open(os.path.join(model_dir_path, "config.json"), "r", encoding="utf-8") as f:
+        with open(
+            os.path.join(model_dir_path, "config.json"), "r", encoding="utf-8"
+        ) as f:
             raw_cfg = json.load(f)
         self.image_token_id = int(raw_cfg.get("image_token_id", 258880))
         self.audio_token_id = int(raw_cfg.get("audio_token_id", 258881))
         self.has_audio_config = bool(raw_cfg.get("audio_config"))
         self.pad_token_id = int(raw_cfg.get("text_config", {}).get("pad_token_id", 0))
-        dtype_name = raw_cfg.get("text_config", {}).get("dtype", raw_cfg.get("dtype", "bfloat16"))
+        dtype_name = raw_cfg.get("text_config", {}).get(
+            "dtype", raw_cfg.get("dtype", "bfloat16")
+        )
         self.pixel_values_dtype = getattr(torch, str(dtype_name), torch.bfloat16)
 
         self.processor = AutoProcessor.from_pretrained(model_dir_path)
-        self.tokenizer = getattr(self.processor, "tokenizer", None) or AutoTokenizer.from_pretrained(
-            model_dir_path
-        )
+        self.tokenizer = getattr(
+            self.processor, "tokenizer", None
+        ) or AutoTokenizer.from_pretrained(model_dir_path)
 
         # 懒加载视觉与音频编码器，纯文本请求零显存开销
         self._vision_tower = None
@@ -69,7 +73,9 @@ class Gemma4Processor(BasicLLMProcessor):
         dtype = torch.float32 if vendor == "mars" else self.pixel_values_dtype
         self._vision_compute_dtype = dtype
 
-        vision_tower = Gemma4VisionModel(cfg.vision_config).to(device=device, dtype=dtype).eval()
+        vision_tower = (
+            Gemma4VisionModel(cfg.vision_config).to(device=device, dtype=dtype).eval()
+        )
         embed_vision = (
             Gemma4MultimodalEmbedder(cfg.vision_config, cfg.text_config)
             .to(device=device, dtype=dtype)
@@ -77,13 +83,15 @@ class Gemma4Processor(BasicLLMProcessor):
         )
 
         vt_sd, ev_sd = {}, {}
-        for sf_path in sorted(glob.glob(os.path.join(self.model_dir_path, "*.safetensors"))):
+        for sf_path in sorted(
+            glob.glob(os.path.join(self.model_dir_path, "*.safetensors"))
+        ):
             sd = load_file(sf_path, device="cpu")
             for k, v in sd.items():
                 if k.startswith("model.vision_tower."):
-                    vt_sd[k[len("model.vision_tower."):]] = v
+                    vt_sd[k[len("model.vision_tower.") :]] = v
                 elif k.startswith("model.embed_vision."):
-                    ev_sd[k[len("model.embed_vision."):]] = v
+                    ev_sd[k[len("model.embed_vision.") :]] = v
         vision_tower.load_state_dict(vt_sd, strict=True)
         embed_vision.load_state_dict(ev_sd, strict=True)
 
@@ -95,12 +103,16 @@ class Gemma4Processor(BasicLLMProcessor):
         if self._audio_tower is not None:
             return
         if not self.has_audio_config:
-            raise ValueError("This Gemma4 model does not have audio_config and does not support audio inputs.")
+            raise ValueError(
+                "This Gemma4 model does not have audio_config and does not support audio inputs."
+            )
         cfg = AutoConfig.from_pretrained(self.model_dir_path)
         device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = self.pixel_values_dtype
 
-        audio_tower = Gemma4AudioModel(cfg.audio_config).to(device=device, dtype=dtype).eval()
+        audio_tower = (
+            Gemma4AudioModel(cfg.audio_config).to(device=device, dtype=dtype).eval()
+        )
         embed_audio = (
             Gemma4MultimodalEmbedder(cfg.audio_config, cfg.text_config)
             .to(device=device, dtype=dtype)
@@ -108,13 +120,15 @@ class Gemma4Processor(BasicLLMProcessor):
         )
 
         at_sd, ea_sd = {}, {}
-        for sf_path in sorted(glob.glob(os.path.join(self.model_dir_path, "*.safetensors"))):
+        for sf_path in sorted(
+            glob.glob(os.path.join(self.model_dir_path, "*.safetensors"))
+        ):
             sd = load_file(sf_path, device="cpu")
             for k, v in sd.items():
                 if k.startswith("model.audio_tower."):
-                    at_sd[k[len("model.audio_tower."):]] = v
+                    at_sd[k[len("model.audio_tower.") :]] = v
                 elif k.startswith("model.embed_audio."):
-                    ea_sd[k[len("model.embed_audio."):]] = v
+                    ea_sd[k[len("model.embed_audio.") :]] = v
         audio_tower.load_state_dict(at_sd, strict=True)
         embed_audio.load_state_dict(ea_sd, strict=True)
 
@@ -122,7 +136,9 @@ class Gemma4Processor(BasicLLMProcessor):
         self._embed_audio = embed_audio
 
     @torch.no_grad()
-    def _encode_images(self, pixel_values: torch.Tensor, image_position_ids: torch.Tensor):
+    def _encode_images(
+        self, pixel_values: torch.Tensor, image_position_ids: torch.Tensor
+    ):
         self._ensure_vision_loaded()
         device = next(self._vision_tower.parameters()).device
         dtype = self.pixel_values_dtype
@@ -132,13 +148,18 @@ class Gemma4Processor(BasicLLMProcessor):
         pos = image_position_ids.to(device=device)
 
         vision_outputs = self._vision_tower(pixel_values=pv, pixel_position_ids=pos)
-        pooler_output = self._embed_vision(inputs_embeds=vision_outputs.last_hidden_state)
+        pooler_output = self._embed_vision(
+            inputs_embeds=vision_outputs.last_hidden_state
+        )
 
-        output_length = pv.shape[-2] // (self._vision_pooling_kernel ** 2)
+        output_length = pv.shape[-2] // (self._vision_pooling_kernel**2)
         k_squared = int((pos.shape[1] // output_length) ** 0.5) ** 2
         non_pad_mask = (pos != -1).all(dim=-1)
         split_sizes = (non_pad_mask.sum(dim=-1) // k_squared).tolist()
-        embeds = [t.detach().to(device=device, dtype=dtype).contiguous() for t in torch.split(pooler_output, split_sizes)]
+        embeds = [
+            t.detach().to(device=device, dtype=dtype).contiguous()
+            for t in torch.split(pooler_output, split_sizes)
+        ]
         if device.type != "cpu":
             torch.cuda.synchronize(device)
         return embeds
@@ -196,9 +217,15 @@ class Gemma4Processor(BasicLLMProcessor):
         if videos:
             raise NotImplementedError("Gemma4Processor does not support video inputs")
         if not images and not audios:
-            return self.tokenizer(prompt, return_tensors=return_tensors, add_special_tokens=False)
+            return self.tokenizer(
+                prompt, return_tensors=return_tensors, add_special_tokens=False
+            )
 
-        proc_kwargs = {"text": prompt, "return_tensors": return_tensors or "pt", **kwargs}
+        proc_kwargs = {
+            "text": prompt,
+            "return_tensors": return_tensors or "pt",
+            **kwargs,
+        }
         if images:
             proc_kwargs["images"] = images
         if audios:
@@ -275,7 +302,9 @@ class Gemma4Processor(BasicLLMProcessor):
                         elif t == "audio_url":
                             new_content.append({"type": "audio"})
                         elif t == "text":
-                            new_content.append({"type": "text", "text": item.get("text", "")})
+                            new_content.append(
+                                {"type": "text", "text": item.get("text", "")}
+                            )
                         else:
                             new_content.append(item)
                     else:
@@ -323,7 +352,9 @@ class Gemma4Processor(BasicLLMProcessor):
                 if int(bound[1]) <= num_cached:
                     continue
                 if int(bound[0]) < num_cached:
-                    raise RuntimeError("Gemma4 cannot partially cache a multimodal span")
+                    raise RuntimeError(
+                        "Gemma4 cannot partially cache a multimodal span"
+                    )
                 pixel_values.append(self._to_infinicore_tensor(img_emb))
                 bounds.append(infinicore.from_torch(bound - num_cached))
                 request_ids.append(request_id)

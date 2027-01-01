@@ -1338,7 +1338,6 @@ def _remap_clover_moe(state_dict, config, *, defer_tie=False):
     return _remap_qwen3_5_moe(state_dict, wrapped, defer_tie=defer_tie)
 
 
-
 def _remap_gemma4(state_dict, config=None, *, defer_tie=False):
     """Adapt Gemma 4 checkpoints to the InfiniLM native layout."""
     cfg = config or {}

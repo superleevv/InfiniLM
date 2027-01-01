@@ -38,6 +38,64 @@ private:
     std::shared_ptr<layers::linear::RowParallelLinear> down_proj_;
 };
 
+class Gemma4Router : public infinilm::weights::ModelWeights {
+public:
+    Gemma4Router(infinilm::runtime::Runtime &runtime,
+                 size_t hidden_size,
+                 size_t num_experts,
+                 size_t top_k_experts,
+                 double rms_norm_eps,
+                 infinilm::runtime::DataType dtype);
+
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states_2d) const;
+
+    const infinilm::runtime::Tensor &per_expert_scale() const { return per_expert_scale_.tensor(); }
+
+private:
+    size_t hidden_size_{0};
+    size_t num_experts_{0};
+    size_t top_k_experts_{0};
+    double rms_norm_eps_{1e-6};
+    infinilm::runtime::Tensor root_size_tensor_;
+    infinilm::weights::Weight scale_;
+    infinilm::weights::Weight per_expert_scale_;
+    std::shared_ptr<layers::linear::ReplicatedLinear> proj_;
+};
+
+class Gemma4Experts : public infinilm::weights::ModelWeights {
+public:
+    Gemma4Experts(infinilm::runtime::Runtime &runtime,
+                  size_t hidden_size,
+                  size_t moe_intermediate_size,
+                  size_t num_experts,
+                  size_t top_k_experts,
+                  const std::string &hidden_activation,
+                  infinilm::runtime::DataType dtype,
+                  const engine::distributed::RankInfo &rank_info);
+
+    infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
+                                      const infinilm::runtime::Tensor &hidden_states_2d,
+                                      const infinilm::runtime::Tensor &top_k_index,
+                                      const infinilm::runtime::Tensor &top_k_weights,
+                                      const infinilm::runtime::Tensor &per_expert_scale) const;
+
+private:
+    size_t hidden_size_{0};
+    size_t moe_intermediate_size_{0};
+    size_t num_experts_{0};
+    size_t top_k_experts_{0};
+    size_t local_expert_start_{0};
+    size_t local_num_experts_{0};
+    size_t tp_size_{1};
+    infinicclComm_t communicator_{nullptr};
+    std::string gelu_approx_{"tanh"};
+    infinilm::weights::Weight gate_up_proj_;
+    infinilm::weights::Weight down_proj_;
+    std::shared_ptr<std::vector<float>> cached_per_expert_scale_;
+};
+
 class Gemma4DecoderLayer : public infinilm::weights::ModelWeights {
 public:
     Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
@@ -66,6 +124,14 @@ private:
     std::shared_ptr<layers::RMSNorm> pre_feedforward_layernorm_;
     std::shared_ptr<layers::RMSNorm> post_feedforward_layernorm_;
     infinilm::weights::Weight layer_scalar_;
+
+    // MoE components (active when enable_moe_block == true)
+    bool enable_moe_block_{false};
+    std::shared_ptr<Gemma4Router> router_;
+    std::shared_ptr<Gemma4Experts> experts_;
+    std::shared_ptr<layers::RMSNorm> pre_feedforward_layernorm_2_;
+    std::shared_ptr<layers::RMSNorm> post_feedforward_layernorm_1_;
+    std::shared_ptr<layers::RMSNorm> post_feedforward_layernorm_2_;
 
     // PLE per-layer residual components
     std::shared_ptr<layers::linear::ReplicatedLinear> per_layer_input_gate_;

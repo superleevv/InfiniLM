@@ -119,21 +119,21 @@ infinilm::runtime::Tensor compute_generic_sdpa_single(
 
     // Q: [num_kv_heads, ngroup * q_len, head_dim]
     auto Q = (q_len == 1 && q_seq->is_contiguous())
-                 ? q_seq->view({num_kv_heads, ngroup, head_dim})
-                 : q_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, ngroup * q_len, head_dim});
+               ? q_seq->view({num_kv_heads, ngroup, head_dim})
+               : q_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, ngroup * q_len, head_dim});
     // K: [num_kv_heads, kv_len, head_dim] -> K_T: [num_kv_heads, head_dim, kv_len]
     auto K = kv_already_hsd
-                 ? k_seq
-                 : ((num_kv_heads == 1 && k_seq->is_contiguous())
-                        ? k_seq->view({1, kv_len, head_dim})
-                        : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim}));
+               ? k_seq
+               : ((num_kv_heads == 1 && k_seq->is_contiguous())
+                      ? k_seq->view({1, kv_len, head_dim})
+                      : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim}));
     auto K_T = K->permute({0, 2, 1});
     // V: [num_kv_heads, kv_len, head_dim]
     auto V = kv_already_hsd
-                 ? v_seq
-                 : ((num_kv_heads == 1 && v_seq->is_contiguous())
-                        ? v_seq->view({1, kv_len, head_dim})
-                        : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim}));
+               ? v_seq
+               : ((num_kv_heads == 1 && v_seq->is_contiguous())
+                      ? v_seq->view({1, kv_len, head_dim})
+                      : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads, kv_len, head_dim}));
 
     auto attn_weights = infinilm::runtime::Tensor::empty(
         runtime, {num_kv_heads, ngroup * q_len, kv_len}, Q->dtype());
@@ -161,9 +161,9 @@ infinilm::runtime::Tensor compute_generic_sdpa_single(
         const int64_t left_diag = need_left_window ? (diag_offset - window_size[0]) : -1;
         infinilm::runtime::Tensor combined_mask;
         const uint64_t mask_key = (static_cast<uint64_t>(q_len) << 40)
-                                  ^ (static_cast<uint64_t>(kv_len) << 16)
-                                  ^ static_cast<uint64_t>(left_diag + 1)
-                                  ^ (need_causal ? (1ULL << 63) : 0ULL);
+                                ^ (static_cast<uint64_t>(kv_len) << 16)
+                                ^ static_cast<uint64_t>(left_diag + 1)
+                                ^ (need_causal ? (1ULL << 63) : 0ULL);
         if (mask_cache != nullptr) {
             auto it = mask_cache->find(mask_key);
             if (it != mask_cache->end()) {
@@ -299,8 +299,8 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> gather_paged_kv_
         const size_t run_blocks = run_end - b + 1;
         const size_t seg_start = (b == first_block) ? (kv_start - b * block_size) : 0;
         const size_t seg_end = (run_end == last_block)
-                                   ? ((run_blocks - 1) * block_size + (kv_len - run_end * block_size))
-                                   : (run_blocks * block_size);
+                                 ? ((run_blocks - 1) * block_size + (kv_len - run_end * block_size))
+                                 : (run_blocks * block_size);
         const size_t take = seg_end - seg_start;
         auto k_src = slice_run(k_cache_layer, first_phys, run_blocks, seg_start, take);
         auto v_src = slice_run(v_cache_layer, first_phys, run_blocks, seg_start, take);
@@ -470,8 +470,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
         if (!qkv_proj_) {
             k_raw = k_proj_->forward(runtime, hs_mut)->view({seq_len, num_kv_heads_, head_dim_});
             v_raw = layer_spec_.use_k_eq_v
-                        ? k_raw
-                        : v_proj_->forward(runtime, hs_mut)->view({seq_len, num_kv_heads_, head_dim_});
+                      ? k_raw
+                      : v_proj_->forward(runtime, hs_mut)->view({seq_len, num_kv_heads_, head_dim_});
         }
 
         infinilm::runtime::Tensor k;
@@ -529,7 +529,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
     infinilm::runtime::Tensor attn_output;
 
     const bool use_flash_attn = (head_dim_ <= 256)
-                                && !(device_.type() == infinilm::runtime::Device::Type::kMars && head_dim_ >= 256);
+                             && !(device_.type() == infinilm::runtime::Device::Type::kMars && head_dim_ >= 256);
     if (use_flash_attn) {
         attn_output = infinilm::runtime::Tensor::empty(
             runtime, {seq_len, num_heads_, head_dim_}, q->dtype());
@@ -616,15 +616,15 @@ infinilm::runtime::Tensor Gemma4Attention::forward_paged_(
                     kv_start, kv_len, num_kv_heads_, head_dim_);
                 const size_t out_len = kv_len - kv_start;
                 k_hsd = (num_kv_heads_ == 1 && k_seq->is_contiguous())
-                            ? k_seq->view({1, out_len, head_dim_})
-                            : (k_seq->is_contiguous()
-                                   ? k_seq->permute({1, 0, 2})
-                                   : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_}));
+                          ? k_seq->view({1, out_len, head_dim_})
+                          : (k_seq->is_contiguous()
+                                 ? k_seq->permute({1, 0, 2})
+                                 : k_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_}));
                 v_hsd = (num_kv_heads_ == 1 && v_seq->is_contiguous())
-                            ? v_seq->view({1, out_len, head_dim_})
-                            : (v_seq->is_contiguous()
-                                   ? v_seq->permute({1, 0, 2})
-                                   : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_}));
+                          ? v_seq->view({1, out_len, head_dim_})
+                          : (v_seq->is_contiguous()
+                                 ? v_seq->permute({1, 0, 2})
+                                 : v_seq->permute({1, 0, 2})->contiguous(runtime)->view({num_kv_heads_, out_len, head_dim_}));
                 if (host_meta != nullptr) {
                     meta->cached_kv_by_source[src_idx] = CachedPagedKV{k_hsd, v_hsd, kv_start, kv_len};
                 }
@@ -716,8 +716,8 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_(
         if (!qkv_proj_) {
             k_raw = k_proj_->forward(runtime, hs_mut)->view({batch_size * seq_len, num_kv_heads_, head_dim_});
             v_raw = layer_spec_.use_k_eq_v
-                        ? k_raw
-                        : v_proj_->forward(runtime, hs_mut)->view({batch_size * seq_len, num_kv_heads_, head_dim_});
+                      ? k_raw
+                      : v_proj_->forward(runtime, hs_mut)->view({batch_size * seq_len, num_kv_heads_, head_dim_});
         }
 
         auto k = apply_rmsnorm_last_dim_(runtime, k_raw, k_norm_->weight());
@@ -737,7 +737,7 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_(
     infinilm::runtime::Tensor attn_out;
 
     const bool use_flash_attn = (head_dim_ <= 256)
-                                && !(device_.type() == infinilm::runtime::Device::Type::kMars && head_dim_ >= 256);
+                             && !(device_.type() == infinilm::runtime::Device::Type::kMars && head_dim_ >= 256);
     if (use_flash_attn) {
         auto k_total = k_cache_full->narrow({{0, 0, batch_size}, {2, 0, total_seq_len}})
                            ->permute({0, 2, 1, 3})

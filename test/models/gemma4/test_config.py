@@ -1,12 +1,16 @@
 import json
 import os
+
 import pytest
 from infinilm.processors.gemma4_processor import Gemma4Processor
 
 
 def _make_gemma4_config(variant: str) -> dict:
     if variant == "e2b":
-        layer_types = ["full_attention" if (i + 1) % 5 == 0 else "sliding_attention" for i in range(35)]
+        layer_types = [
+            "full_attention" if (i + 1) % 5 == 0 else "sliding_attention"
+            for i in range(35)
+        ]
         return {
             "model_type": "gemma4",
             "image_token_id": 258880,
@@ -29,7 +33,10 @@ def _make_gemma4_config(variant: str) -> dict:
             },
         }
     if variant == "e4b":
-        layer_types = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(42)]
+        layer_types = [
+            "full_attention" if (i + 1) % 6 == 0 else "sliding_attention"
+            for i in range(42)
+        ]
         return {
             "model_type": "gemma4",
             "image_token_id": 258880,
@@ -52,7 +59,10 @@ def _make_gemma4_config(variant: str) -> dict:
             },
         }
     if variant == "31b":
-        layer_types = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(60)]
+        layer_types = [
+            "full_attention" if (i + 1) % 6 == 0 else "sliding_attention"
+            for i in range(60)
+        ]
         return {
             "model_type": "gemma4",
             "image_token_id": 258880,
@@ -84,7 +94,9 @@ def _make_gemma4_config(variant: str) -> dict:
         ("31b", 60, 5376, 32, 16, 1024, False, False, 262144),
     ],
 )
-def test_gemma4_family_config_specs(variant, layers, hidden, q_heads, kv_heads, sw, has_ple, has_audio, max_pos):
+def test_gemma4_family_config_specs(
+    variant, layers, hidden, q_heads, kv_heads, sw, has_ple, has_audio, max_pos
+):
     cfg = _make_gemma4_config(variant)
     tc = cfg["text_config"]
     assert cfg["model_type"] == "gemma4"
@@ -97,7 +109,10 @@ def test_gemma4_family_config_specs(variant, layers, hidden, q_heads, kv_heads, 
     assert bool(cfg.get("audio_config")) == has_audio
     assert tc["max_position_embeddings"] == max_pos
     assert len(tc["layer_types"]) == layers
-    assert "sliding_attention" in tc["layer_types"] and "full_attention" in tc["layer_types"]
+    assert (
+        "sliding_attention" in tc["layer_types"]
+        and "full_attention" in tc["layer_types"]
+    )
 
 
 def test_31b_rejects_audio_tower_load():

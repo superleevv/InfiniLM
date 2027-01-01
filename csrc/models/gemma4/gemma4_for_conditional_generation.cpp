@@ -113,8 +113,8 @@ InfinilmModel::Output Gemma4CausalLMBase<BackboneT>::forward(
     if (!input.sample_all_positions && input.input_offsets.has_value()) {
         const size_t num_requests = input.input_offsets.value()->numel() - 1;
         const bool is_packed_prefill = hidden_states->ndim() == 3
-                                       && hidden_states->size(0) == 1
-                                       && hidden_states->size(1) > num_requests;
+                                    && hidden_states->size(0) == 1
+                                    && hidden_states->size(1) > num_requests;
         if (is_packed_prefill) {
             auto end_offsets = input.input_offsets.value()->narrow({{0, 1, num_requests}});
             auto last_pos = infinilm::runtime::Tensor::empty(runtime, end_offsets->shape(), end_offsets->dtype());

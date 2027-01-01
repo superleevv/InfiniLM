@@ -1,13 +1,19 @@
 #include "gemma4_text.hpp"
 
+#include "../../execution/graph/graph.hpp"
 #include "../../execution/submit.hpp"
+#include "../../layers/linear/dense.hpp"
 #include "../../utils.hpp"
 #include <base/add.h>
+#include <base/fill.h>
 #include <base/gelu.h>
 #include <base/mul.h>
 #include <base/rms_norm.h>
+#include <base/topk_softmax.h>
 #include <cmath>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 
 namespace infinilm::models::gemma4 {
 namespace {
@@ -43,8 +49,6 @@ infinilm::runtime::Tensor make_scalar_tensor(infinilm::runtime::Runtime &runtime
     }
     return t;
 }
-
-
 
 infinilm::runtime::Tensor add_tensors(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &a,
@@ -202,6 +206,301 @@ infinilm::runtime::Tensor Gemma4MLP::forward(infinilm::runtime::Runtime &runtime
     return down_proj_->forward(runtime, gate);
 }
 
+Gemma4Router::Gemma4Router(infinilm::runtime::Runtime &runtime,
+                           size_t hidden_size,
+                           size_t num_experts,
+                           size_t top_k_experts,
+                           double rms_norm_eps,
+                           infinilm::runtime::DataType dtype)
+    : hidden_size_(hidden_size),
+      num_experts_(num_experts),
+      top_k_experts_(top_k_experts),
+      rms_norm_eps_(rms_norm_eps) {
+    if (hidden_size_ == 0 || num_experts_ == 0 || top_k_experts_ == 0 || top_k_experts_ > num_experts_) {
+        throw std::invalid_argument("Gemma4Router invalid geometry");
+    }
+    root_size_tensor_ = make_scalar_tensor(runtime, std::pow(static_cast<double>(hidden_size_), -0.5), dtype);
+    scale_ = infinilm::weights::Weight(runtime, {hidden_size_}, dtype);
+    this->bind_weight("scale", scale_);
+    per_expert_scale_ = infinilm::weights::Weight(runtime, {num_experts_}, dtype);
+    this->bind_weight("per_expert_scale", per_expert_scale_);
+    proj_ = this->bind_child(
+        "proj",
+        std::make_shared<layers::linear::ReplicatedLinear>(runtime, hidden_size_, num_experts_, false, dtype));
+}
+
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+Gemma4Router::forward(infinilm::runtime::Runtime &runtime,
+                      const infinilm::runtime::Tensor &hidden_states_2d) const {
+    const size_t ntoken = hidden_states_2d->size(0);
+    auto normed = infinilm::runtime::Tensor::empty(runtime, {ntoken, hidden_size_}, hidden_states_2d->dtype());
+    infinilm::execution::submit<infini::ops::RmsNorm>(
+        runtime, infini::ops::Config::Automatic(),
+        hidden_states_2d, scale_.tensor(), static_cast<float>(rms_norm_eps_), normed);
+    mul_into(runtime, normed, root_size_tensor_, normed);
+
+    auto expert_scores = proj_->forward(runtime, normed);
+
+    auto topk_weights = infinilm::runtime::Tensor::empty(runtime, {ntoken, top_k_experts_}, infinilm::runtime::DataType::kFloat32);
+    auto topk_indices = infinilm::runtime::Tensor::empty(runtime, {ntoken, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+    auto topk_scratch = infinilm::runtime::Tensor::empty(runtime, {ntoken, top_k_experts_}, infinilm::runtime::DataType::kInt32);
+
+    infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
+    topk_config.set_implementation_index(
+        infini::ops::TopkSoftmax::DefaultConfig(runtime.device().type()).implementation_index());
+    infinilm::execution::submit<infini::ops::TopkSoftmax>(
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay, topk_config,
+        expert_scores,
+        std::optional<infinilm::runtime::Tensor>{},
+        std::optional<infinilm::runtime::Tensor>{},
+        true /* norm_topk_prob */,
+        topk_weights, topk_indices, topk_scratch);
+
+    return std::make_tuple(topk_weights, topk_indices);
+}
+
+Gemma4Experts::Gemma4Experts(infinilm::runtime::Runtime &runtime,
+                             size_t hidden_size,
+                             size_t moe_intermediate_size,
+                             size_t num_experts,
+                             size_t top_k_experts,
+                             const std::string &hidden_activation,
+                             infinilm::runtime::DataType dtype,
+                             const engine::distributed::RankInfo &rank_info)
+    : hidden_size_(hidden_size),
+      moe_intermediate_size_(moe_intermediate_size),
+      num_experts_(num_experts),
+      top_k_experts_(top_k_experts),
+      tp_size_(static_cast<size_t>(rank_info.tp_size)),
+      communicator_(rank_info.comm),
+      gelu_approx_(resolve_gelu_approx(hidden_activation)),
+      cached_per_expert_scale_(std::make_shared<std::vector<float>>()) {
+    const size_t tp_rank = static_cast<size_t>(rank_info.tp_rank);
+    if (num_experts_ == 0 || moe_intermediate_size_ == 0 || num_experts_ % tp_size_ != 0) {
+        throw std::invalid_argument("Gemma4Experts requires positive dimensions and num_experts divisible by tp_size");
+    }
+    local_num_experts_ = num_experts_ / tp_size_;
+    local_expert_start_ = tp_rank * local_num_experts_;
+
+    gate_up_proj_ = infinilm::weights::Weight(
+        runtime, {num_experts_, 2 * moe_intermediate_size_, hidden_size_}, dtype, 0, tp_rank, tp_size_);
+    this->bind_weight("gate_up_proj", gate_up_proj_);
+
+    down_proj_ = infinilm::weights::Weight(
+        runtime, {num_experts_, hidden_size_, moe_intermediate_size_}, dtype, 0, tp_rank, tp_size_);
+    this->bind_weight("down_proj", down_proj_);
+}
+
+infinilm::runtime::Tensor Gemma4Experts::forward(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states_2d,
+    const infinilm::runtime::Tensor &top_k_index,
+    const infinilm::runtime::Tensor &top_k_weights,
+    const infinilm::runtime::Tensor &per_expert_scale) const {
+    runtime.assertOwnerThread();
+    auto final_hidden_states = infinilm::runtime::Tensor::empty(
+        runtime, hidden_states_2d->shape(), hidden_states_2d->dtype());
+
+    const auto execute = [](infinilm::runtime::Runtime &rt,
+                            const infinilm::runtime::Tensor &x,
+                            const infinilm::runtime::Tensor &indices,
+                            const infinilm::runtime::Tensor &weights,
+                            const infinilm::runtime::Tensor &expert_scale_dev,
+                            infinilm::runtime::Tensor out,
+                            const infinilm::runtime::Tensor &w_gu_all,
+                            const infinilm::runtime::Tensor &w_down_all,
+                            const std::shared_ptr<std::vector<float>> &scale_cache,
+                            size_t num_experts,
+                            size_t local_start,
+                            size_t local_count,
+                            size_t top_k,
+                            size_t inter_dim,
+                            const std::string &gelu_approx) {
+        rt.assertOwnerThread();
+        const auto dtype = x->dtype();
+        const auto dev_type = rt.device().type();
+
+        if (scale_cache->empty()) {
+            scale_cache->resize(num_experts, 1.0f);
+            auto sc_contig = expert_scale_dev->is_contiguous() ? expert_scale_dev : expert_scale_dev->contiguous(rt);
+            if (sc_contig->dtype() == infinilm::runtime::DataType::kFloat32) {
+                rt.memcpyD2H(scale_cache->data(), sc_contig->data(), num_experts * sizeof(float));
+            } else if (sc_contig->dtype() == infinilm::runtime::DataType::kBFloat16) {
+                std::vector<uint16_t> raw(num_experts);
+                rt.memcpyD2H(raw.data(), sc_contig->data(), num_experts * sizeof(uint16_t));
+                for (size_t i = 0; i < num_experts; ++i) {
+                    (*scale_cache)[i] = bf16_to_f32(raw[i]);
+                }
+            } else if (sc_contig->dtype() == infinilm::runtime::DataType::kFloat16) {
+                std::vector<uint16_t> raw(num_experts);
+                rt.memcpyD2H(raw.data(), sc_contig->data(), num_experts * sizeof(uint16_t));
+                for (size_t i = 0; i < num_experts; ++i) {
+                    (*scale_cache)[i] = fp16_to_f32(raw[i]);
+                }
+            }
+        }
+
+        auto contig_w = weights->is_contiguous() ? weights : weights->contiguous(rt);
+        auto contig_i = indices->is_contiguous() ? indices : indices->contiguous(rt);
+        std::vector<float> host_w(contig_w->numel());
+        std::vector<int32_t> host_i(contig_i->numel());
+        rt.memcpyD2H(host_w.data(), contig_w->data(), contig_w->nbytes());
+        rt.memcpyD2H(host_i.data(), contig_i->data(), contig_i->nbytes());
+
+        const size_t ntoken = x->size(0);
+        const size_t hdim = x->size(1);
+        const size_t local_end = local_start + local_count;
+        const auto &es = *scale_cache;
+
+        if (ntoken == 1) {
+            bool has_local = false;
+            for (size_t k = 0; k < top_k; ++k) {
+                const int e = host_i[k];
+                if (e < 0 || static_cast<size_t>(e) < local_start || static_cast<size_t>(e) >= local_end) {
+                    continue;
+                }
+                const size_t le = static_cast<size_t>(e) - local_start;
+                const float score = host_w[k] * es[static_cast<size_t>(e)];
+                auto w_gu = w_gu_all->narrow({{0, le, 1}})->squeeze(0);
+                auto w_down = w_down_all->narrow({{0, le, 1}})->squeeze(0);
+                auto gu = infinilm::layers::linear::dense_projection(rt, x, w_gu, std::nullopt, 1.0f);
+                auto flat = gu->view({2 * inter_dim});
+                auto gate = flat->narrow({{0, 0, inter_dim}})->view({1, inter_dim});
+                auto up = flat->narrow({{0, inter_dim, inter_dim}})->view({1, inter_dim});
+                gelu_inplace(rt, gate, gelu_approx);
+                mul_into(rt, gate, up, gate);
+                auto down = infinilm::layers::linear::dense_projection(rt, gate, w_down, std::nullopt, score);
+                if (!has_local) {
+                    out->copy_from(rt, down);
+                    has_local = true;
+                } else {
+                    add_into(rt, out, down, out);
+                }
+            }
+            if (!has_local) {
+                infinilm::execution::submit<infini::ops::Fill>(
+                    rt, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Fill::DefaultConfig(dev_type), out, 0.0, out);
+            }
+            return;
+        }
+
+        // Prefill / multi-token path: bucket tokens by local expert for batched GEMM
+        infinilm::execution::submit<infini::ops::Fill>(
+            rt, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Fill::DefaultConfig(dev_type), out, 0.0, out);
+
+        std::vector<std::vector<std::pair<size_t, float>>> buckets(local_count);
+        for (size_t t = 0; t < ntoken; ++t) {
+            const size_t base = t * top_k;
+            for (size_t k = 0; k < top_k; ++k) {
+                const int e = host_i[base + k];
+                if (e >= 0 && static_cast<size_t>(e) >= local_start && static_cast<size_t>(e) < local_end) {
+                    buckets[static_cast<size_t>(e) - local_start].emplace_back(
+                        t, host_w[base + k] * es[static_cast<size_t>(e)]);
+                }
+            }
+        }
+
+        for (size_t le = 0; le < local_count; ++le) {
+            const auto &items = buckets[le];
+            if (items.empty()) {
+                continue;
+            }
+            auto w_gu = w_gu_all->narrow({{0, le, 1}})->squeeze(0);
+            auto w_down = w_down_all->narrow({{0, le, 1}})->squeeze(0);
+            const size_t m = items.size();
+
+            if (m == 1) {
+                const size_t tok = items[0].first;
+                const float score = items[0].second;
+                auto x_row = x->narrow({{0, tok, 1}});
+                auto gu = infinilm::layers::linear::dense_projection(rt, x_row, w_gu, std::nullopt, 1.0f);
+                auto flat = gu->view({2 * inter_dim});
+                auto gate = flat->narrow({{0, 0, inter_dim}})->view({1, inter_dim});
+                auto up = flat->narrow({{0, inter_dim, inter_dim}})->view({1, inter_dim});
+                gelu_inplace(rt, gate, gelu_approx);
+                mul_into(rt, gate, up, gate);
+                auto down = infinilm::layers::linear::dense_projection(rt, gate, w_down, std::nullopt, score);
+                auto dst_row = out->narrow({{0, tok, 1}});
+                add_into(rt, dst_row, down, dst_row);
+                continue;
+            }
+
+            auto x_bucket = infinilm::runtime::Tensor::empty(rt, {m, hdim}, dtype);
+            for (size_t j = 0; j < m; ++j) {
+                x_bucket->narrow({{0, j, 1}})->copy_from(rt, x->narrow({{0, items[j].first, 1}}));
+            }
+            auto gu = infinilm::layers::linear::dense_projection(rt, x_bucket, w_gu, std::nullopt, 1.0f);
+            auto gate = gu->narrow({{1, 0, inter_dim}})->contiguous(rt);
+            auto up = gu->narrow({{1, inter_dim, inter_dim}})->contiguous(rt);
+            gelu_inplace(rt, gate, gelu_approx);
+            mul_into(rt, gate, up, gate);
+            auto down = infinilm::layers::linear::dense_projection(rt, gate, w_down, std::nullopt, 1.0f);
+
+            auto scales = infinilm::runtime::Tensor::empty(rt, {m, 1}, dtype);
+            if (dtype == infinilm::runtime::DataType::kBFloat16) {
+                std::vector<uint16_t> sv(m);
+                for (size_t j = 0; j < m; ++j) {
+                    sv[j] = f32_to_bf16(items[j].second);
+                }
+                rt.memcpyH2D(scales->data(), sv.data(), m * sizeof(uint16_t), false);
+            } else if (dtype == infinilm::runtime::DataType::kFloat16) {
+                std::vector<uint16_t> sv(m);
+                for (size_t j = 0; j < m; ++j) {
+                    sv[j] = f32_to_fp16(items[j].second);
+                }
+                rt.memcpyH2D(scales->data(), sv.data(), m * sizeof(uint16_t), false);
+            } else {
+                std::vector<float> sv(m);
+                for (size_t j = 0; j < m; ++j) {
+                    sv[j] = items[j].second;
+                }
+                rt.memcpyH2D(scales->data(), sv.data(), m * sizeof(float), false);
+            }
+            mul_into(rt, down, scales, down);
+
+            for (size_t j = 0; j < m; ++j) {
+                auto dst_row = out->narrow({{0, items[j].first, 1}});
+                auto src_row = down->narrow({{0, j, 1}});
+                add_into(rt, dst_row, src_row, dst_row);
+            }
+        }
+    };
+
+    if (runtime.isGraphRecording()) {
+        infinilm::execution::graph::GraphTensor g_x{runtime, hidden_states_2d};
+        infinilm::execution::graph::GraphTensor g_idx{runtime, top_k_index};
+        infinilm::execution::graph::GraphTensor g_w{runtime, top_k_weights};
+        infinilm::execution::graph::GraphTensor g_es{runtime, per_expert_scale};
+        infinilm::execution::graph::GraphTensor g_out{runtime, final_hidden_states};
+        runtime.addGraphOperator(std::make_shared<infinilm::execution::graph::RecordedCall>(
+            [execute, g_x, g_idx, g_w, g_es, g_out,
+             w_gu = gate_up_proj_.tensor(), w_down = down_proj_.tensor(),
+             scale_cache = cached_per_expert_scale_,
+             num_experts = num_experts_, local_start = local_expert_start_,
+             local_count = local_num_experts_, top_k = top_k_experts_,
+             inter_dim = moe_intermediate_size_, gelu_approx = gelu_approx_,
+             owner = runtime.shared_from_this()]() mutable {
+                execute(*owner, g_x, g_idx, g_w, g_es, g_out,
+                        w_gu, w_down, scale_cache,
+                        num_experts, local_start, local_count, top_k, inter_dim, gelu_approx);
+            },
+            false));
+    } else {
+        execute(runtime, hidden_states_2d, top_k_index, top_k_weights, per_expert_scale,
+                final_hidden_states, gate_up_proj_.tensor(), down_proj_.tensor(),
+                cached_per_expert_scale_, num_experts_, local_expert_start_,
+                local_num_experts_, top_k_experts_, moe_intermediate_size_, gelu_approx_);
+    }
+
+    if (tp_size_ > 1 && communicator_ != nullptr) {
+        infinilm::engine::distributed::allreduce_(
+            runtime, final_hidden_states, final_hidden_states, infinicclSum, communicator_);
+    }
+    return final_hidden_states;
+}
+
 Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
                                        const Gemma4TextSpec &text_spec,
                                        const Gemma4LayerSpec &layer_spec,
@@ -211,7 +510,8 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
                                        backends::AttentionBackend attention_backend)
     : layer_spec_(layer_spec),
       hidden_size_per_layer_input_(text_spec.hidden_size_per_layer_input),
-      gelu_approx_(resolve_gelu_approx(text_spec.hidden_activation)) {
+      gelu_approx_(resolve_gelu_approx(text_spec.hidden_activation)),
+      enable_moe_block_(text_spec.enable_moe_block) {
     const size_t h = text_spec.hidden_size;
     const double eps = text_spec.rms_norm_eps;
 
@@ -231,6 +531,24 @@ Gemma4DecoderLayer::Gemma4DecoderLayer(infinilm::runtime::Runtime &runtime,
 
     layer_scalar_ = infinilm::weights::Weight(runtime, {1}, dtype);
     this->bind_weight("layer_scalar", layer_scalar_);
+
+    if (enable_moe_block_) {
+        router_ = this->bind_child(
+            "router",
+            std::make_shared<Gemma4Router>(
+                runtime, h, text_spec.num_experts, text_spec.top_k_experts, eps, dtype));
+        experts_ = this->bind_child(
+            "experts",
+            std::make_shared<Gemma4Experts>(
+                runtime, h, text_spec.moe_intermediate_size, text_spec.num_experts,
+                text_spec.top_k_experts, text_spec.hidden_activation, dtype, rank_info));
+        pre_feedforward_layernorm_2_ = this->bind_child(
+            "pre_feedforward_layernorm_2", std::make_shared<layers::RMSNorm>(runtime, h, eps, dtype));
+        post_feedforward_layernorm_1_ = this->bind_child(
+            "post_feedforward_layernorm_1", std::make_shared<layers::RMSNorm>(runtime, h, eps, dtype));
+        post_feedforward_layernorm_2_ = this->bind_child(
+            "post_feedforward_layernorm_2", std::make_shared<layers::RMSNorm>(runtime, h, eps, dtype));
+    }
 
     if (hidden_size_per_layer_input_ > 0) {
         per_layer_input_gate_ = this->bind_child(
@@ -264,6 +582,23 @@ infinilm::runtime::Tensor Gemma4DecoderLayer::forward(
 
     // 2. Feed-forward block
     h = mlp_->forward(runtime, h);
+    if (enable_moe_block_) {
+        apply_rmsnorm_2d_inplace(runtime, h, *post_feedforward_layernorm_1_);
+
+        const auto orig_shape = out->shape();
+        const size_t dim = orig_shape.back();
+        const size_t rows = out->numel() / dim;
+        auto residual_flat = out->is_contiguous()
+                               ? out->view({rows, dim})
+                               : out->contiguous(runtime)->view({rows, dim});
+
+        auto [top_k_weights, top_k_index] = router_->forward(runtime, residual_flat);
+        auto moe_in = apply_rmsnorm_2d(runtime, residual_flat, *pre_feedforward_layernorm_2_);
+        auto h2 = experts_->forward(runtime, moe_in, top_k_index, top_k_weights, router_->per_expert_scale());
+        h2 = h2->view(orig_shape);
+        apply_rmsnorm_2d_inplace(runtime, h2, *post_feedforward_layernorm_2_);
+        add_into(runtime, h, h2, h);
+    }
     apply_rmsnorm_2d_inplace(runtime, h, *post_feedforward_layernorm_);
     add_into(runtime, out, h, out);
 
@@ -293,8 +628,8 @@ Gemma4TextModel::Gemma4TextModel(infinilm::runtime::Runtime &runtime,
       dtype_(model_config_->get_dtype()) {
     embed_scale_ = quantize_scalar_for_dtype(std::sqrt(static_cast<double>(spec_.hidden_size)), dtype_);
     ple_embed_scale_ = spec_.hidden_size_per_layer_input > 0
-                           ? quantize_scalar_for_dtype(std::sqrt(static_cast<double>(spec_.hidden_size_per_layer_input)), dtype_)
-                           : 1.0;
+                         ? quantize_scalar_for_dtype(std::sqrt(static_cast<double>(spec_.hidden_size_per_layer_input)), dtype_)
+                         : 1.0;
     ple_proj_scale_ = std::pow(static_cast<double>(spec_.hidden_size), -0.5);
     ple_combine_scale_ = std::pow(2.0, -0.5);
     embed_scale_tensor_ = make_scalar_tensor(runtime, embed_scale_, dtype_);
@@ -393,8 +728,8 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
     const bool zero_copy_ple = (ple_dim > 0 && per_layer_inputs && b == 1 && s == 1
                                 && per_layer_inputs->is_contiguous());
     auto ple_2d = zero_copy_ple
-                      ? per_layer_inputs->view({spec_.num_hidden_layers, ple_dim})
-                      : infinilm::runtime::Tensor{};
+                    ? per_layer_inputs->view({spec_.num_hidden_layers, ple_dim})
+                    : infinilm::runtime::Tensor{};
 
     for (size_t i = 0; i < spec_.num_hidden_layers; ++i) {
         infinilm::runtime::Tensor pli;

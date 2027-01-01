@@ -93,9 +93,8 @@ Gemma4TextSpec parse_gemma4_text_spec(const std::shared_ptr<infinilm::config::Mo
         throw std::invalid_argument("Gemma4 layer_types length must equal num_hidden_layers");
     }
 
-    const size_t first_kv_shared_layer_idx =
-        spec.num_kv_shared_layers > 0 ? (spec.num_hidden_layers - spec.num_kv_shared_layers)
-                                      : spec.num_hidden_layers;
+    const size_t first_kv_shared_layer_idx = spec.num_kv_shared_layers > 0 ? (spec.num_hidden_layers - spec.num_kv_shared_layers)
+                                                                           : spec.num_hidden_layers;
 
     std::unordered_map<std::string, size_t> last_non_shared_by_type;
     for (size_t i = 0; i < first_kv_shared_layer_idx; ++i) {

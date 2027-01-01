@@ -29,7 +29,17 @@ def test_remap_gemma4_filters_multimodal_and_shared_kv_and_ties_lm_head():
     out = _remap_gemma4(sd, cfg)
     assert "lm_head.weight" in out
     assert out["lm_head.weight"] is dummy
-    assert not any(k.startswith(("model.vision_tower.", "model.embed_vision.", "model.audio_tower.", "model.embed_audio.")) for k in out)
+    assert not any(
+        k.startswith(
+            (
+                "model.vision_tower.",
+                "model.embed_vision.",
+                "model.audio_tower.",
+                "model.embed_audio.",
+            )
+        )
+        for k in out
+    )
     # 非共享层保留 KV，共享层 (layer >= 2) 过滤 KV 权重但保留 q_proj
     assert "model.language_model.layers.0.self_attn.k_proj.weight" in out
     assert "model.language_model.layers.0.self_attn.v_proj.weight" in out

@@ -7,9 +7,8 @@ import wave
 
 import pytest
 import torch
-from PIL import Image
-
 from infinilm.llm.llm import LLM, SamplingParams
+from PIL import Image
 
 
 def resolve_test_device() -> str:
